@@ -1211,6 +1211,190 @@ fun TestStructuredProtocolVariantsAndLegacyCompatibility(t: ^testing.Test) {
 	}
 }
 
+@Test
+fun TestConfiguredMaxFrameBytesFlowAndDecoderBoundaries(t: ^testing.Test) {
+	// Explicit limits larger than DEFAULT_MAX_FRAME_BYTES must not be clamped to the default.
+	let overDefault = DEFAULT_MAX_FRAME_BYTES + 1
+	match ValidateKafkaFrameLength(overDefault, overDefault) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("limit > default rejected: " + e)
+	}
+	match ValidateKafkaFrameLength(overDefault, DEFAULT_MAX_FRAME_BYTES) {
+		.Ok(_) => t.Fail("length > default must be rejected under default limit")
+		.Err(e) => t.Assert(e.Contains("exceeds max " + I64ToString(DEFAULT_MAX_FRAME_BYTES)), "unexpected default limit error: " + e)
+	}
+
+	// A frame header claiming DEFAULT+1 bytes is incomplete (needs more bytes), not invalid,
+	// when the configured limit is larger than the default.
+	var hdrOnly = WireWriter.New()
+	hdrOnly.WriteI32(overDefault as I32)
+	match UnframeKafkaPacketWithError(hdrOnly.Bytes(), 0, overDefault) {
+		.Ok(.None) => {}
+		.Ok(.Some(_)) => t.Fail("header-only frame must not decode as complete")
+		.Err(e) => t.Fail("configured max > default was clamped/rejected: " + e.ToString())
+	}
+	match UnframeKafkaPacketWithError(hdrOnly.Bytes(), 0, 0) {
+		.Err(e) => ExpectCorruptCodecError(t, "default unframe over default limit", e)
+		_ => t.Fail("default limit must reject header > DEFAULT_MAX_FRAME_BYTES")
+	}
+
+	// FinishKafkaFrameWithLimit enforces its explicit payload bound and writes a consistent prefix.
+	var fwErr = WireWriter.NewFramed()
+	fwErr.WriteRawBytes([1 as U8, 2 as U8, 3 as U8, 4 as U8, 5 as U8])
+	match FinishKafkaFrameWithLimit(var fwErr, 4) {
+		.Ok(_) => t.Fail("FinishKafkaFrameWithLimit must reject payload > limit")
+		.Err(e) => t.Assert(e.Contains("exceeds max 4"), "unexpected finish limit error: " + e)
+	}
+	var fwOk = WireWriter.NewFramed()
+	fwOk.WriteRawBytes([1 as U8, 2 as U8, 3 as U8, 4 as U8, 5 as U8])
+	match FinishKafkaFrameWithLimit(var fwOk, 5) {
+		.Ok(frame) => {
+			t.Equal(frame.Len(), 9)
+			var hr = WireReader.FromRange(frame, 0, 4)
+			match hr.ReadI32() {
+				.Ok(v) => t.Assert(v == 5 as I32, "framed prefix must equal payload length")
+				.Err(e) => t.Fail(e)
+			}
+		}
+		.Err(e) => t.Fail("exact-limit FinishKafkaFrameWithLimit failed: " + e)
+	}
+
+	// Encoder max-aware variant uses the explicit payload limit at exact boundary.
+	let encFrame = match EncodeApiVersionsRequestWithMaxFrameBytes(0 as I16, 1 as I32, .Some("c"), ApiVersionsRequest.Default(), DEFAULT_MAX_FRAME_BYTES) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("ApiVersions encode failed: " + e.ToString())
+			return
+		}
+	}
+	let encPayloadLen = encFrame.Len() - 4
+	match EncodeApiVersionsRequestWithMaxFrameBytes(0 as I16, 1 as I32, .Some("c"), ApiVersionsRequest.Default(), encPayloadLen) {
+		.Ok(f) => t.Equal(f.Len(), encFrame.Len())
+		.Err(e) => t.Fail("exact-limit encode must succeed: " + e.ToString())
+	}
+	match EncodeApiVersionsRequestWithMaxFrameBytes(0 as I16, 1 as I32, .Some("c"), ApiVersionsRequest.Default(), encPayloadLen - 1) {
+		.Ok(_) => t.Fail("over-limit encode must fail")
+		.Err(e) => {
+			ExpectCorruptCodecError(t, "EncodeApiVersionsRequestWithMaxFrameBytes", e)
+			t.Assert(e.message.Contains("exceeds max " + I64ToString(encPayloadLen - 1)), "unexpected encoder limit error: " + e.message)
+		}
+	}
+
+	// Decoder max-aware variant uses the explicit payload limit at exact boundary.
+	var avRespW = WireWriter.New()
+	ResponseHeader.New(1 as I32).EncodeTo(var avRespW, 0 as I16)
+	avRespW.WriteI16(0 as I16)
+	avRespW.WriteArrayLen(1)
+	avRespW.WriteI16(API_PRODUCE)
+	avRespW.WriteI16(0 as I16)
+	avRespW.WriteI16(9 as I16)
+	let avPayload = avRespW.Bytes()
+	let avPayloadLen = avPayload.Len()
+	match DecodeApiVersionsResponseWithMaxFrameBytes(0 as I16, avPayload, avPayloadLen) {
+		.Ok(r) => t.Equal(r.apiKeys.Len(), 1)
+		.Err(e) => t.Fail("exact-limit ApiVersions decode failed: " + e.ToString())
+	}
+	match DecodeApiVersionsResponseWithMaxFrameBytes(0 as I16, avPayload, avPayloadLen - 1) {
+		.Ok(_) => t.Fail("over-limit ApiVersions decode must fail")
+		.Err(e) => {
+			ExpectCorruptCodecError(t, "DecodeApiVersionsResponseWithMaxFrameBytes", e)
+			t.Assert(e.message.Contains("exceeds max " + I64ToString(avPayloadLen - 1)), "unexpected decoder limit error: " + e.message)
+		}
+	}
+
+	// Fetch max-aware decoder wrapper boundary.
+	var fetchW = WireWriter.New()
+	ResponseHeader.New(5 as I32).EncodeTo(var fetchW, 0 as I16)
+	fetchW.WriteI32(0 as I32)
+	fetchW.WriteArrayLen(0)
+	let fetchPayload = fetchW.Bytes()
+	let fetchPayloadLen = fetchPayload.Len()
+	match DecodeFetchResponseWithMaxFrameBytes(5 as I16, fetchPayload, fetchPayloadLen) {
+		.Ok(r) => t.Equal(r.responses.Len(), 0)
+		.Err(e) => t.Fail("exact-limit Fetch decode failed: " + e.ToString())
+	}
+	match DecodeFetchResponseWithMaxFrameBytes(5 as I16, fetchPayload, fetchPayloadLen - 1) {
+		.Ok(_) => t.Fail("over-limit Fetch decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "DecodeFetchResponseWithMaxFrameBytes", e)
+	}
+	match DecodeFetchResponseBatchesWithMaxFrameBytes(5 as I16, fetchPayload, fetchPayloadLen - 1) {
+		.Ok(_) => t.Fail("over-limit FetchBatches decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "DecodeFetchResponseBatchesWithMaxFrameBytes", e)
+	}
+
+	// RecordBatch decoders accept an explicit limit and reject below actual buffer/batch size.
+	let rb = RecordBatch.FromRecords([Record.FromStrings("k", "v")], 1700000000000)
+	let rbBytes = rb.Encode()
+	let rbLen = rbBytes.Len()
+	match DecodeRecordBatchesWithMaxFrameBytes(rbBytes, rbLen) {
+		.Ok(bs) => t.Equal(bs.Len(), 1)
+		.Err(e) => t.Fail("exact-limit RecordBatches decode failed: " + e)
+	}
+	match DecodeRecordBatchesWithMaxFrameBytes(rbBytes, rbLen - 1) {
+		.Ok(_) => t.Fail("over-limit RecordBatches decode must fail")
+		.Err(e) => t.Assert(e.Contains("exceeds max " + I64ToString(rbLen - 1)), "unexpected RecordBatches limit error: " + e)
+	}
+	match DecodeRecordBatchAtWithMaxFrameBytes(rbBytes, 0, rbLen) {
+		.Ok(pair) => t.Equal(pair.1, rbLen)
+		.Err(e) => t.Fail("exact-limit RecordBatchAt decode failed: " + e)
+	}
+	match DecodeRecordBatchAtWithMaxFrameBytes(rbBytes, 0, rbLen - 1) {
+		.Ok(_) => t.Fail("over-limit RecordBatchAt decode must fail")
+		.Err(e) => t.Assert(e.Contains("exceeds max " + I64ToString(rbLen - 1)), "unexpected RecordBatchAt limit error: " + e)
+	}
+}
+
+@Test
+fun TestFramedPacketPrefixValidation(t: ^testing.Test) {
+	let payload = [1 as U8, 2 as U8, 3 as U8, 4 as U8]
+	let framed = FrameKafkaPacket(payload)
+	match ValidateKafkaFramedPacket(framed, 4) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("valid framed packet rejected: " + e)
+	}
+	match ValidateKafkaFramedPacket(framed, 3) {
+		.Ok(_) => t.Fail("over-limit framed packet must fail")
+		.Err(e) => t.Assert(e.Contains("exceeds max 3"), "unexpected limit error: " + e)
+	}
+	match ValidateKafkaFramedPacket([1 as U8, 2 as U8, 3 as U8], 64) {
+		.Ok(_) => t.Fail("short frame must fail")
+		.Err(e) => t.Assert(e.Contains("too short for length prefix"), "unexpected short-frame error: " + e)
+	}
+
+	// Embedded prefix larger or smaller than actual payload must be rejected.
+	var bigPrefix = WireWriter.New()
+	bigPrefix.WriteI32(5 as I32)
+	bigPrefix.WriteRawBytes(payload)
+	match ValidateKafkaFramedPacket(bigPrefix.Bytes(), 64) {
+		.Ok(_) => t.Fail("prefix > actual payload must fail")
+		.Err(e) => t.Assert(e.Contains("does not match actual payload size"), "unexpected mismatch error: " + e)
+	}
+	var smallPrefix = WireWriter.New()
+	smallPrefix.WriteI32(3 as I32)
+	smallPrefix.WriteRawBytes(payload)
+	match ValidateKafkaFramedPacket(smallPrefix.Bytes(), 64) {
+		.Ok(_) => t.Fail("prefix < actual payload must fail")
+		.Err(e) => t.Assert(e.Contains("does not match actual payload size"), "unexpected mismatch error: " + e)
+	}
+
+	// Negative embedded prefix fails even though the buffer itself is 4 bytes.
+	var negPrefix = WireWriter.New()
+	negPrefix.WriteI32(-1 as I32)
+	match ValidateKafkaFramedPacket(negPrefix.Bytes(), 64) {
+		.Ok(_) => t.Fail("negative prefix must fail")
+		.Err(e) => t.Assert(e.Contains("negative frame size"), "unexpected negative-prefix error: " + e)
+	}
+
+	// Prefix limit is checked before mismatch reporting.
+	var overPrefix = WireWriter.New()
+	overPrefix.WriteI32(5 as I32)
+	overPrefix.WriteRawBytes([1 as U8, 2 as U8, 3 as U8, 4 as U8, 5 as U8])
+	match ValidateKafkaFramedPacket(overPrefix.Bytes(), 4) {
+		.Ok(_) => t.Fail("prefix exceeding max must fail")
+		.Err(e) => t.Assert(e.Contains("exceeds max 4"), "unexpected prefix limit error: " + e)
+	}
+}
+
 @Bench
 fun BenchKafkaCrc32c64KB(b: ^testing.Bench) {
 	let data: List[U8] = []

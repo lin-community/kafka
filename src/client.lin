@@ -301,15 +301,20 @@ def KafkaClient {
 		}
 	}
 
-	fun WriteFrame(var self, frame: List[U8]) -> Unit ! KafkaError {
-		if self.closed { return .Err(KafkaError.Transport("kafka: client is closed")) }
+	fun ValidateOutgoingFrame(self, frame: List[U8]) -> Unit ! KafkaError {
 		if frame.Len() < 4 {
 			return .Err(KafkaError.Codec("kafka wire: frame too short for length prefix (" + I64ToString(frame.Len()) + " bytes)"))
 		}
-		match ValidateKafkaFrameLength(frame.Len() - 4, self.config.EffectiveMaxFrameBytes()) {
+		match ValidateKafkaFramedPacket(frame, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(KafkaError.Codec("outgoing " + e))
 		}
+		.Ok(.())
+	}
+
+	fun WriteFrame(var self, frame: List[U8]) -> Unit ! KafkaError {
+		if self.closed { return .Err(KafkaError.Transport("kafka: client is closed")) }
+		try self.ValidateOutgoingFrame(frame)
 		if let .Err(e) = SendAllKafka(self.stream, frame) {
 			self.Close()
 			return .Err(e)
@@ -376,6 +381,13 @@ def KafkaClient {
 			return .Err(KafkaError.Client("kafka: RoundTripPipeline frames and correlationIds length mismatch"))
 		}
 		var i: I64 = 0
+		if !self.closed {
+			for i < frames.Len() {
+				try self.ValidateOutgoingFrame(frames[i])
+				i += 1
+			}
+		}
+		i = 0
 		for i < frames.Len() {
 			try self.WriteFrame(frames[i])
 			i += 1
@@ -405,23 +417,23 @@ def KafkaClient {
 
 	pub fun ApiVersions(var self) -> ApiVersionsResponse ! KafkaError {
 		let cid = self.AllocCorrelationId()
-		let frame = match EncodeApiVersionsRequestWithError(3 as I16, cid, .Some(self.config.clientId), ApiVersionsRequest.Default()) {
+		let frame = match EncodeApiVersionsRequestWithMaxFrameBytes(3 as I16, cid, .Some(self.config.clientId), ApiVersionsRequest.Default(), self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeApiVersionsResponseWithError(3 as I16, payload) {
+		let resp = match DecodeApiVersionsResponseWithMaxFrameBytes(3 as I16, payload, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(r) => r
 			.Err(e) => return .Err(e)
 		}
 		if resp.errorCode == .UnsupportedVersion {
 			let cid2 = self.AllocCorrelationId()
-			let frame0 = match EncodeApiVersionsRequestWithError(0 as I16, cid2, .Some(self.config.clientId), ApiVersionsRequest.Default()) {
+			let frame0 = match EncodeApiVersionsRequestWithMaxFrameBytes(0 as I16, cid2, .Some(self.config.clientId), ApiVersionsRequest.Default(), self.config.EffectiveMaxFrameBytes()) {
 				.Ok(f) => f
 				.Err(e) => return .Err(e)
 			}
 			let payload0 = try self.RoundTrip(frame0, cid2)
-			let resp0 = match DecodeApiVersionsResponseWithError(0 as I16, payload0) {
+			let resp0 = match DecodeApiVersionsResponseWithMaxFrameBytes(0 as I16, payload0, self.config.EffectiveMaxFrameBytes()) {
 				.Ok(r) => r
 				.Err(e) => return .Err(e)
 			}
@@ -447,12 +459,12 @@ def KafkaClient {
 	pub fun MetadataVersion(var self, apiVersion: I16, topics: ?List[String], allowAutoTopicCreation: Bool) -> MetadataResponse ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = MetadataRequest.New(topics, allowAutoTopicCreation)
-		let frame = match EncodeMetadataRequestWithError(apiVersion, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeMetadataRequestWithMaxFrameBytes(apiVersion, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		match DecodeMetadataResponseWithError(apiVersion, payload) {
+		match DecodeMetadataResponseWithMaxFrameBytes(apiVersion, payload, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(r) => .Ok(r)
 			.Err(e) => .Err(e)
 		}
@@ -467,12 +479,12 @@ def KafkaClient {
 			timeoutMs: self.config.produceTimeoutMs
 			validateOnly: false
 		}
-		let frame = match EncodeCreateTopicsRequestWithError(3 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeCreateTopicsRequestWithMaxFrameBytes(3 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeCreateTopicsResponseWithError(3 as I16, payload) {
+		let resp = match DecodeCreateTopicsResponseWithMaxFrameBytes(3 as I16, payload, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(r) => r
 			.Err(e) => return .Err(e)
 		}
@@ -495,12 +507,12 @@ def KafkaClient {
 	pub fun DeleteTopic(var self, name: String) -> DeleteTopicResult ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = DeleteTopicsRequest{ topicNames: [name]; timeoutMs: self.config.produceTimeoutMs }
-		let frame = match EncodeDeleteTopicsRequestWithError(3 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeDeleteTopicsRequestWithMaxFrameBytes(3 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeDeleteTopicsResponseWithError(3 as I16, payload) {
+		let resp = match DecodeDeleteTopicsResponseWithMaxFrameBytes(3 as I16, payload, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(r) => r
 			.Err(e) => return .Err(e)
 		}
@@ -530,12 +542,12 @@ def KafkaClient {
 		}]
 		}]
 		}
-		let frame = match EncodeListOffsetsRequestWithError(2 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeListOffsetsRequestWithMaxFrameBytes(2 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeListOffsetsResponseWithError(2 as I16, payload) {
+		let resp = match DecodeListOffsetsResponseWithMaxFrameBytes(2 as I16, payload, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(r) => r
 			.Err(e) => return .Err(e)
 		}
@@ -590,7 +602,7 @@ def KafkaClient {
 			partitions: [ProducePartitionData{ index: partition; records: encodedBatch }]
 		}]
 		}
-		let frame = match EncodeProduceRequestWithError(5 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeProduceRequestWithMaxFrameBytes(5 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
@@ -607,7 +619,7 @@ def KafkaClient {
 		}
 
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeProduceResponseWithError(5 as I16, payload) {
+		let resp = match DecodeProduceResponseWithMaxFrameBytes(5 as I16, payload, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(r) => r
 			.Err(e) => return .Err(e)
 		}
@@ -648,7 +660,7 @@ def KafkaClient {
 				partitions: [ProducePartitionData{ index: item.partition; records: encodedBatch }]
 			}]
 			}
-			let frame = match EncodeProduceRequestWithError(5 as I16, cid, .Some(self.config.clientId), req) {
+			let frame = match EncodeProduceRequestWithMaxFrameBytes(5 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 				.Ok(f) => f
 				.Err(e) => return .Err(e)
 			}
@@ -678,7 +690,7 @@ def KafkaClient {
 		let results: List[ProducePartitionResult] = []
 		i = 0
 		for i < payloads.Len() {
-			let resp = match DecodeProduceResponseWithError(5 as I16, payloads[i]) {
+			let resp = match DecodeProduceResponseWithMaxFrameBytes(5 as I16, payloads[i], self.config.EffectiveMaxFrameBytes()) {
 				.Ok(r) => r
 				.Err(e) => return .Err(e)
 			}
@@ -710,12 +722,12 @@ def KafkaClient {
 		let limit = if maxBytes <= 0 as I32 { self.config.fetchMaxBytes } else { maxBytes }
 		let cid = self.AllocCorrelationId()
 		let req = FetchRequest.Single(topic, partition, offset, self.config.fetchMaxWaitMs, self.config.fetchMinBytes, limit)
-		let frame = match EncodeFetchRequestWithError(5 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeFetchRequestWithMaxFrameBytes(5 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match if flatten { DecodeFetchResponseWithError(5 as I16, payload) } else { DecodeFetchResponseBatchesWithError(5 as I16, payload) } {
+		let resp = match if flatten { DecodeFetchResponseWithMaxFrameBytes(5 as I16, payload, self.config.EffectiveMaxFrameBytes()) } else { DecodeFetchResponseBatchesWithMaxFrameBytes(5 as I16, payload, self.config.EffectiveMaxFrameBytes()) } {
 			.Ok(r) => r
 			.Err(e) => return .Err(e)
 		}
@@ -737,12 +749,12 @@ def KafkaClient {
 	pub fun FindCoordinator(var self, groupId: String) -> FindCoordinatorResponse ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = FindCoordinatorRequest{ key: groupId; keyType: COORDINATOR_TYPE_GROUP }
-		let frame = match EncodeFindCoordinatorRequestWithError(2 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeFindCoordinatorRequestWithMaxFrameBytes(2 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeFindCoordinatorResponseWithError(2 as I16, payload) {
+		let resp = match DecodeFindCoordinatorResponseWithMaxFrameBytes(2 as I16, payload, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(r) => r
 			.Err(e) => return .Err(e)
 		}
@@ -776,12 +788,12 @@ def KafkaClient {
 		}]
 		}]
 		}
-		let frame = match EncodeOffsetCommitRequestWithError(3 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeOffsetCommitRequestWithMaxFrameBytes(3 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeOffsetCommitResponseWithError(3 as I16, payload) {
+		let resp = match DecodeOffsetCommitResponseWithMaxFrameBytes(3 as I16, payload, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(r) => r
 			.Err(e) => return .Err(e)
 		}
@@ -805,12 +817,12 @@ def KafkaClient {
 			groupId: groupId
 			topics: .Some([OffsetFetchTopicRequest{ name: topic; partitionIndexes: [partition] }])
 		}
-		let frame = match EncodeOffsetFetchRequestWithError(3 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeOffsetFetchRequestWithMaxFrameBytes(3 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeOffsetFetchResponseWithError(3 as I16, payload) {
+		let resp = match DecodeOffsetFetchResponseWithMaxFrameBytes(3 as I16, payload, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(r) => r
 			.Err(e) => return .Err(e)
 		}

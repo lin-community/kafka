@@ -1291,6 +1291,64 @@ fun TestClientMaxFrameBytesStructuredErrors(t: ^testing.Test) {
 	inListener.Close()
 }
 
+@Test
+fun TestLoopbackOutgoingFramePrefixValidation(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		var got: I64 = 0
+		if let .Ok(s) = listener.Accept() {
+			var st = s
+			st.SetReadTimeoutMs(300)
+			match st.Recv(1024) {
+				.Ok(chunk) => {
+					got = chunk.Len()
+				}
+				.Err(_) => {}
+			}
+			st.Close()
+		}
+		got
+	}
+	let cfg = KafkaConfig.New("127.0.0.1", port).WithMaxFrameBytes(16).WithReadTimeoutMs(2000).WithWriteTimeoutMs(2000)
+	var client = match KafkaClient.ConnectConfig(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectConfig failed: " + e.ToString())
+			_ = srvTask.Join()
+			listener.Close()
+			return
+		}
+	}
+
+	// A valid first frame plus a second frame whose embedded prefix disagrees with its actual
+	// payload size must be rejected before ANY bytes are transmitted (no partial pipeline send).
+	let validFrame = FrameKafkaPacket([1 as U8, 2 as U8, 3 as U8, 4 as U8])
+	var badW = WireWriter.New()
+	badW.WriteI32(2 as I32)
+	badW.WriteRawBytes([1 as U8, 2 as U8, 3 as U8, 4 as U8])
+	let badFrame = badW.Bytes()
+	match client.RoundTripPipeline([validFrame, badFrame], [1 as I32, 2 as I32]) {
+		.Ok(_) => t.Fail("malformed outgoing frame prefix must fail")
+		.Err(e) => {
+			t.Assert(e.code == .CorruptMessage, "prefix mismatch must be CorruptMessage, got " + e.ToString())
+			t.Assert(e.ErrorCode() != .None, "prefix mismatch must expose structured error code")
+			t.Assert(e.message.Contains("outgoing"), "prefix mismatch error must mention outgoing frame: " + e.message)
+			t.Assert(e.message.Contains("does not match actual payload size"), "prefix mismatch error must explain mismatch: " + e.message)
+		}
+	}
+	client.Close()
+	let received = srvTask.Join()
+	t.Equal(received, 0)
+	listener.Close()
+}
+
 // --- Optional Live Kafka / Redpanda Integration Test (guarded by LIN_KAFKA_TEST_ADDR) ---
 
 @Test
