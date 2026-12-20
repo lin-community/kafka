@@ -427,15 +427,36 @@ def KafkaError {
 	}
 
 	/// Constructs a broker protocol error from a raw `INT16` wire code and context label.
-
 	pub fun FromWireCode(rawCode: I16, context: String) -> KafkaError {
 		let ec = KafkaErrorCode.FromCode(rawCode)
 		let msg = context + ": " + ec.Name() + " (" + I64ToString(rawCode as I64) + ")"
 		KafkaError{ code: ec; message: msg; isProtocolError: true }
 	}
 
-	/// Formats this error as a human-readable string.
+	/// Constructs a wire-codec error preserving a structured `KafkaErrorCode.CorruptMessage` context when needed.
+	pub fun Codec(message: String) -> KafkaError {
+		KafkaError{ code: .CorruptMessage; message: message; isProtocolError: false }
+	}
 
+	/// Constructs a network/transport error (`isProtocolError = false`).
+	pub fun Transport(message: String) -> KafkaError {
+		KafkaError{ code: .NetworkException; message: message; isProtocolError: false }
+	}
+
+	/// Returns the structured broker `KafkaErrorCode` if this error carries one, or `.None`.
+	pub fun ErrorCode(self) -> ?KafkaErrorCode {
+		if self.isProtocolError || !self.code.IsOk() { return .Some(self.code) }
+		.None
+	}
+
+	/// Returns `true` if this error represents a retriable Kafka error code.
+	pub fun IsRetriable(self) -> Bool {
+		self.code.IsRetriable()
+	}
+}
+
+def KafkaError: ToString {
+	/// Formats this error as a human-readable string.
 	pub fun ToString(self) -> String {
 		if self.isProtocolError {
 			return "[" + self.code.Name() + "(" + I64ToString(self.code.Code() as I64) + ")] " + self.message

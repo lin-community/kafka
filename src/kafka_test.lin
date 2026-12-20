@@ -875,3 +875,84 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 		.Err(e) => t.Fail(e)
 	}
 }
+
+@Test
+fun TestCrc32cTableStructuredErrorsAndSingleBufferBatch(t: ^testing.Test) {
+	// Verify lookup-table CRC32C matches RFC 3720 vector and incremental chunk updates
+	t.Equal(Crc32cString("123456789"), 0xE3069283 as U32)
+	let all = StringToBytes("123456789")
+	let part1 = Crc32cUpdate(0 as U32, all, 0, 4)
+	let part2 = Crc32cUpdate(part1, all, 4, 9)
+	t.Equal(part2, 0xE3069283 as U32)
+
+	// Verify structured KafkaError helpers preserve KafkaErrorCode and retriable semantics
+	let protoErr = KafkaError.FromWireCode(3 as I16, "Produce")
+	t.Assert(protoErr.isProtocolError, "protocol error flag")
+	t.Assert(protoErr.IsRetriable(), "UnknownTopicOrPartition is retriable")
+	match protoErr.ErrorCode() {
+		.Some(c) => t.Assert(c == .UnknownTopicOrPartition, "preserved UnknownTopicOrPartition code")
+		.None => t.Fail("expected structured error code")
+	}
+	let codecErr = KafkaError.Codec("bad frame")
+	match codecErr.ErrorCode() {
+		.Some(c) => t.Assert(c == .CorruptMessage, "codec error maps to CorruptMessage")
+		.None => t.Fail("expected CorruptMessage code")
+	}
+	let netErr = KafkaError.Transport("eof")
+	t.Assert(netErr.IsRetriable(), "NetworkException is retriable")
+
+	// Verify single-buffer RecordBatch.EncodeInto roundtrip with headers, null keys, and large values
+	let recs: List[Record] = []
+	var i: I64 = 0
+	for i < 16 {
+		var r = if i % 2 == 0 { Record.FromStrings("key-" + I64ToString(i), "val-" + I64ToString(i)) } else { Record.FromValueString("null-key-val-" + I64ToString(i)) }
+		r = r.WithHeader("idx", I64ToString(i)).WithTimestamp(1700000000000 + i * 10)
+		recs.Push(r)
+		i += 1
+	}
+	let batch = RecordBatch.FromRecords(recs, 1700000000000)
+	var w = WireWriter.New()
+	batch.EncodeInto(var w)
+	let encoded = w.Bytes()
+	t.Assert(BytesEqual(encoded, batch.Encode()), "EncodeInto must match Encode byte-for-byte")
+	match DecodeRecordBatch(encoded) {
+		.Ok(dec) => {
+			t.Equal(dec.records.Len(), 16)
+			t.Equal(dec.records[0].headers.Len(), 1)
+			t.Equal(dec.records[15].offset, 15)
+		}
+		.Err(e) => t.Fail("DecodeRecordBatch failed: " + e)
+	}
+}
+
+@Bench
+fun BenchKafkaCrc32c64KB(b: ^testing.Bench) {
+	let data: List[U8] = []
+	var i: I64 = 0
+	for i < 65536 {
+		data.Push((i * 31 + 7 & 255) as U8)
+		i += 1
+	}
+	b.SetBytes(data.Len())
+	b.Iter(() => { b.Keep(Crc32c(data)) })
+}
+
+@Bench
+fun BenchKafkaRecordBatchEncodeDecode64(b: ^testing.Bench) {
+	let recs: List[Record] = []
+	var i: I64 = 0
+	for i < 64 {
+		recs.Push(Record.FromStrings("order-" + I64ToString(i), "payload-data-for-benchmark-record-0123456789").WithHeader("trace", "abc123"))
+		i += 1
+	}
+	let batch = RecordBatch.FromRecords(recs, 1700000000000)
+	let sample = batch.Encode()
+	b.SetBytes(sample.Len())
+	b.Iter(() => {
+		let wire = batch.Encode()
+		match DecodeRecordBatch(wire) {
+			.Ok(d) => b.Keep(d.records.Len())
+			.Err(_) => {}
+		}
+	})
+}

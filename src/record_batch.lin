@@ -97,33 +97,20 @@ def Record {
 	}
 
 	/// Returns a copy of this record with an explicit Unix millisecond `timestamp`.
-
 	pub fun WithTimestamp(self, timestampMs: I64) -> Record {
-		Record{
-			offset: self.offset
-			timestamp: timestampMs
-			attributes: self.attributes
-			key: self.key
-			value: self.value
-			headers: self.headers
-		}
+		var copy = self
+		copy.timestamp = timestampMs
+		copy
 	}
 
 	/// Returns a copy of this record with an explicit `offset`.
-
 	pub fun WithOffset(self, offset: I64) -> Record {
-		Record{
-			offset: offset
-			timestamp: self.timestamp
-			attributes: self.attributes
-			key: self.key
-			value: self.value
-			headers: self.headers
-		}
+		var copy = self
+		copy.offset = offset
+		copy
 	}
 
 	/// Returns a copy of this record with an additional header appended.
-
 	pub fun WithHeader(self, key: String, value: String) -> Record {
 		let nextHeaders: List[RecordHeader] = []
 		var i: I64 = 0
@@ -132,14 +119,9 @@ def Record {
 			i += 1
 		}
 		nextHeaders.Push(RecordHeader.FromString(key, value))
-		Record{
-			offset: self.offset
-			timestamp: self.timestamp
-			attributes: self.attributes
-			key: self.key
-			value: self.value
-			headers: nextHeaders
-		}
+		var copy = self
+		copy.headers = nextHeaders
+		copy
 	}
 
 	/// Returns the key bytes decoded as UTF-8, or `.None` if the key is null.
@@ -233,11 +215,10 @@ def RecordBatch {
 		self.attributes as I64 & 32 != 0
 	}
 
-	/// Encodes this `RecordBatch` into canonical Kafka RecordBatch v2 wire bytes,
-	/// automatically computing `batchLength` and the CRC32C checksum.
-
-	pub fun Encode(self) -> List[U8] {
-		var w = WireWriter.New()
+	/// Encodes this `RecordBatch` directly into `w` in a single buffer pass (no per-record temporary buffers),
+	/// automatically backfilling `batchLength` and the CRC32C checksum.
+	pub fun EncodeInto(self, var w: WireWriter) {
+		let batchStart = w.Len()
 		w.WriteI64(self.baseOffset)
 		let batchLenPos = w.Len()
 		w.WriteI32(0 as I32) // placeholder for batchLength
@@ -248,70 +229,110 @@ def RecordBatch {
 
 		let crcStart = w.Len()
 		w.WriteI16(self.attributes)
-		let lastDelta = if self.records.Len() > 0 && self.lastOffsetDelta == 0 as I32 && self.records.Len() > 1 { (self.records.Len() - 1) as I32 } else { self.lastOffsetDelta }
+		let recCount = self.records.Len()
+		let lastDelta = if recCount > 0 && self.lastOffsetDelta == 0 as I32 && recCount > 1 { (recCount - 1) as I32 } else { self.lastOffsetDelta }
 		w.WriteI32(lastDelta)
 		w.WriteI64(self.baseTimestamp)
 		w.WriteI64(self.maxTimestamp)
 		w.WriteI64(self.producerId)
 		w.WriteI16(self.producerEpoch)
 		w.WriteI32(self.baseSequence)
-		w.WriteI32(self.records.Len() as I32)
+		w.WriteI32(recCount as I32)
 
-		let hasExplicitOffsets = self.records.Len() > 0 && self.records[0].offset >= self.baseOffset && (self.records.Len() == 1 || self.records[1].offset > self.records[0].offset)
+		let hasExplicitOffsets = recCount > 0 && self.records[0].offset >= self.baseOffset && (recCount == 1 || self.records[1].offset > self.records[0].offset)
 		var i: I64 = 0
-		for i < self.records.Len() {
+		for i < recCount {
 			let rec = self.records[i]
-			var rw = WireWriter.New()
-			rw.WriteI8(rec.attributes)
 			let tsDelta = rec.timestamp - self.baseTimestamp
-			rw.WriteVarlong(tsDelta)
 			let offDelta = if hasExplicitOffsets && rec.offset >= self.baseOffset { (rec.offset - self.baseOffset) as I32 } else { i as I32 }
-			rw.WriteVarint(offDelta)
 
+			// Compute exact record body size in O(1) so we write directly into `w` with zero temp buffer copies.
+			var bodyLen: I64 = 1 + VarlongLen(tsDelta) + VarintLen(offDelta)
 			match rec.key {
 				.Some(k) => {
-					rw.WriteVarint(k.Len() as I32)
-					rw.WriteRawBytes(k)
+					bodyLen += VarintLen(k.Len() as I32) + k.Len()
 				}
-				.None => rw.WriteVarint(-1 as I32)
+				.None => {
+					bodyLen += VarintLen(-1 as I32)
+				}
 			}
-
 			match rec.value {
 				.Some(v) => {
-					rw.WriteVarint(v.Len() as I32)
-					rw.WriteRawBytes(v)
+					bodyLen += VarintLen(v.Len() as I32) + v.Len()
 				}
-				.None => rw.WriteVarint(-1 as I32)
+				.None => {
+					bodyLen += VarintLen(-1 as I32)
+				}
 			}
-
-			rw.WriteVarint(rec.headers.Len() as I32)
+			let hdrCount = rec.headers.Len()
+			bodyLen += VarintLen(hdrCount as I32)
 			var hi: I64 = 0
-			for hi < rec.headers.Len() {
+			for hi < hdrCount {
 				let hdr = rec.headers[hi]
-				rw.WriteVarint(hdr.key.Len() as I32)
-				rw.WriteRawString(hdr.key)
+				bodyLen += VarintLen(hdr.key.Len() as I32) + hdr.key.Len()
 				match hdr.value {
 					.Some(hv) => {
-						rw.WriteVarint(hv.Len() as I32)
-						rw.WriteRawBytes(hv)
+						bodyLen += VarintLen(hv.Len() as I32) + hv.Len()
 					}
-					.None => rw.WriteVarint(-1 as I32)
+					.None => {
+						bodyLen += VarintLen(-1 as I32)
+					}
 				}
 				hi += 1
 			}
 
-			let recBody = rw.Bytes()
-			w.WriteVarint(recBody.Len() as I32)
-			w.WriteRawBytes(recBody)
+			w.WriteVarint(bodyLen as I32)
+			w.WriteI8(rec.attributes)
+			w.WriteVarlong(tsDelta)
+			w.WriteVarint(offDelta)
+
+			match rec.key {
+				.Some(k) => {
+					w.WriteVarint(k.Len() as I32)
+					w.WriteRawBytes(k)
+				}
+				.None => w.WriteVarint(-1 as I32)
+			}
+
+			match rec.value {
+				.Some(v) => {
+					w.WriteVarint(v.Len() as I32)
+					w.WriteRawBytes(v)
+				}
+				.None => w.WriteVarint(-1 as I32)
+			}
+
+			w.WriteVarint(hdrCount as I32)
+			hi = 0
+			for hi < hdrCount {
+				let hdr = rec.headers[hi]
+				w.WriteVarint(hdr.key.Len() as I32)
+				w.WriteRawString(hdr.key)
+				match hdr.value {
+					.Some(hv) => {
+						w.WriteVarint(hv.Len() as I32)
+						w.WriteRawBytes(hv)
+					}
+					.None => w.WriteVarint(-1 as I32)
+				}
+				hi += 1
+			}
 			i += 1
 		}
 
-		let totalLen = w.Len()
-		let batchLen = (totalLen - 12) as I32
+		let batchEnd = w.Len()
+		let batchLen = (batchEnd - batchStart - 12) as I32
 		w.PutI32At(batchLenPos, batchLen)
 
-		let computedCrc = Crc32cRange(w.buf, crcStart, totalLen)
+		let computedCrc = Crc32cRange(w.buf, crcStart, batchEnd)
 		w.PutU32At(crcPos, computedCrc)
+	}
+
+	/// Encodes this `RecordBatch` into canonical Kafka RecordBatch v2 wire bytes,
+	/// automatically computing `batchLength` and the CRC32C checksum.
+	pub fun Encode(self) -> List[U8] {
+		var w = WireWriter.New()
+		self.EncodeInto(var w)
 		w.Bytes()
 	}
 }

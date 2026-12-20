@@ -836,7 +836,6 @@ fun TestLoopbackKafkaClientFullLifecycle(t: ^testing.Test) {
 			var st = s
 			MockBrokerServe(var st, port, false)
 		}
-		listener.Close()
 		0
 	}
 
@@ -977,6 +976,7 @@ fun TestLoopbackKafkaClientFullLifecycle(t: ^testing.Test) {
 	client.Close()
 	t.Assert(client.IsClosed(), "client must be closed")
 	_ = srvTask.Join()
+	listener.Close()
 }
 
 @Test
@@ -996,7 +996,6 @@ fun TestLoopbackApiVersionsV3Fallback(t: ^testing.Test) {
 			var st = s
 			MockBrokerServe(var st, port, true)
 		}
-		listener.Close()
 		0
 	}
 
@@ -1019,6 +1018,7 @@ fun TestLoopbackApiVersionsV3Fallback(t: ^testing.Test) {
 	}
 	client.Close()
 	_ = srvTask.Join()
+	listener.Close()
 }
 
 @Test
@@ -1038,7 +1038,6 @@ fun TestLoopbackProducerAndConsumer(t: ^testing.Test) {
 			var st = s
 			MockBrokerServe(var st, port, false)
 		}
-		listener.Close()
 		0
 	}
 
@@ -1092,6 +1091,89 @@ fun TestLoopbackProducerAndConsumer(t: ^testing.Test) {
 
 	consumer.Close()
 	_ = srvTask.Join()
+	listener.Close()
+}
+
+@Test
+fun TestConfigTimeoutsAndPipelinedProduceFetchBatches(t: ^testing.Test) {
+	// P0 KF-7: verify writeTimeoutMs is independent of connectTimeoutMs
+	let cfg = KafkaConfig.New("127.0.0.1", 9092).WithReadTimeoutMs(4500).WithWriteTimeoutMs(6500)
+	t.Equal(cfg.connectTimeoutMs, 10000)
+	t.Equal(cfg.readTimeoutMs, 4500)
+	t.Equal(cfg.writeTimeoutMs, 6500)
+
+	// KF-8 & KF-4: verify pipelined produce (multi-correlationId) and FetchBatches / ForEachFetchRecord
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+
+	let srvTask = spawn {
+
+		if let .Ok(s) = listener.Accept() {
+			var st = s
+			MockBrokerServe(var st, port, false)
+		}
+		0
+	}
+
+	let liveCfg = KafkaConfig.New("127.0.0.1", port).WithReadTimeoutMs(5000).WithWriteTimeoutMs(5000)
+	var client = match KafkaClient.ConnectConfig(liveCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectConfig failed: " + e.ToString())
+			_ = srvTask.Join()
+			listener.Close()
+			return
+		}
+	}
+
+	if let .Err(e) = client.CreateTopic("pipe-topic", 1 as I32, 1 as I16) {
+		t.Fail("CreateTopic failed: " + e.ToString())
+		client.Close()
+		_ = srvTask.Join()
+		listener.Close()
+		return
+	}
+
+	var producer = Producer.FromClient(client, "pipe-topic")
+	let b1: List[Record] = [Record.FromStrings("k0", "v0"), Record.FromStrings("k1", "v1")]
+	let b2: List[Record] = [Record.FromStrings("k2", "v2")]
+	let b3: List[Record] = [Record.FromStrings("k3", "v3"), Record.FromStrings("k4", "v4")]
+	match producer.SendPipelined(0 as I32, [b1, b2, b3]) {
+		.Ok(offsets) => {
+			t.Equal(offsets.Len(), 3)
+			t.Equal(offsets[0], 0)
+			t.Equal(offsets[1], 2)
+			t.Equal(offsets[2], 3)
+		}
+		.Err(e) => t.Fail("SendPipelined failed: " + e.ToString())
+	}
+
+	match producer.client.FetchBatches("pipe-topic", 0 as I32, 0, 1048576 as I32) {
+		.Ok(part) => {
+			t.Equal(part.records.Len(), 0)
+			t.Equal(part.batches.Len(), 3)
+			let collected: List[String] = []
+			ForEachFetchRecord(part, (rec: Record) => {
+				if let .Some(v) = rec.ValueString() {
+					collected.Push(v)
+				}
+			})
+			t.Equal(collected.Len(), 5)
+			t.Equal(collected[0], "v0")
+			t.Equal(collected[4], "v4")
+		}
+		.Err(e) => t.Fail("FetchBatches failed: " + e.ToString())
+	}
+
+	producer.Close()
+	_ = srvTask.Join()
+	listener.Close()
 }
 
 // --- Optional Live Kafka / Redpanda Integration Test (guarded by LIN_KAFKA_TEST_ADDR) ---

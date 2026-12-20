@@ -135,6 +135,10 @@ LIN_KAFKA_TEST_ADDR=127.0.0.1:19092 lin test --no-cache -v
 docker rm -f redpanda-test
 ```
 
+## Known Limitations
+
+- **Connect timeout**: `std.net.TcpStream.Connect` does not yet expose a connect-phase deadline; `KafkaConfig.connectTimeoutMs` is retained for forward compatibility while `readTimeoutMs` and `writeTimeoutMs` configure socket read and write timeouts.
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).

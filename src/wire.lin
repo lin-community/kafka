@@ -8,33 +8,56 @@ import std.strings
 
 // --- Byte / String Conversion Utilities ---
 
+/// Appends raw UTF-8 bytes of `s` directly into `dst`.
+pub fun AppendStringBytes(dst: List[U8], s: String) {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		dst.Push(s.ByteAt(i))
+		i += 1
+	}
+}
+
+/// Appends `src[start..end]` directly into `dst`.
+pub fun AppendBytesRange(dst: List[U8], src: List[U8], start: I64, end: I64) {
+	var i = if start < 0 { 0 } else { start }
+	let limit = if end > src.Len() { src.Len() } else { end }
+	for i < limit {
+		dst.Push(src[i])
+		i += 1
+	}
+}
+
 /// Converts a UTF-8 `String` into a `List[U8]` of its raw bytes.
 pub fun StringToBytes(s: String) -> List[U8] {
 	let out: List[U8] = []
-	var i: I64 = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
-	}
+	AppendStringBytes(out, s)
 	out
 }
 
-/// Converts a `List[U8]` into a `String` containing the exact raw bytes.
-pub fun BytesToString(bytes: List[U8]) -> String {
+/// Converts `bytes[start..end]` into a `String` containing the exact raw bytes.
+pub fun BytesToStringRange(bytes: List[U8], start: I64, end: I64) -> String {
 	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < bytes.Len() {
+	var i = if start < 0 { 0 } else { start }
+	let limit = if end > bytes.Len() { bytes.Len() } else { end }
+	for i < limit {
 		sb.AppendByte(bytes[i])
 		i += 1
 	}
 	sb.Build()
 }
 
+/// Converts a `List[U8]` into a `String` containing the exact raw bytes.
+pub fun BytesToString(bytes: List[U8]) -> String {
+	BytesToStringRange(bytes, 0, bytes.Len())
+}
+
 /// Returns `true` if `a` and `b` have identical length and byte contents.
 pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
-	if a.Len() != b.Len() { return false }
+	let n = a.Len()
+	if n != b.Len() { return false }
 	var i: I64 = 0
-	for i < a.Len() {
+	for i < n {
 		if a[i] != b[i] { return false }
 		i += 1
 	}
@@ -44,13 +67,40 @@ pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
 /// Returns a newly allocated slice of `buf[start..end]`, clamped to bounds.
 pub fun SliceBytes(buf: List[U8], start: I64, end: I64) -> List[U8] {
 	let out: List[U8] = []
-	var i = if start < 0 { 0 } else { start }
-	let limit = if end > buf.Len() { buf.Len() } else { end }
-	for i < limit {
-		out.Push(buf[i])
-		i += 1
-	}
+	AppendBytesRange(out, buf, start, end)
 	out
+}
+
+/// Returns the encoded byte length of an unsigned 32-bit base-128 varint.
+pub fun Uvarint32Len(value: U32) -> I64 {
+	var v = value
+	var n: I64 = 1
+	for v & 0xFFFFFF80 as U32 != 0 as U32 {
+		v = v >> 7
+		n += 1
+	}
+	n
+}
+
+/// Returns the encoded byte length of an unsigned 64-bit base-128 varint.
+pub fun Uvarint64Len(value: U64) -> I64 {
+	var v = value
+	var n: I64 = 1
+	for v >= 0x80 as U64 {
+		v = v >> 7
+		n += 1
+	}
+	n
+}
+
+/// Returns the encoded byte length of a ZigZag-encoded signed 32-bit varint.
+pub fun VarintLen(value: I32) -> I64 {
+	Uvarint32Len(ZigZagEncode32(value))
+}
+
+/// Returns the encoded byte length of a ZigZag-encoded signed 64-bit varint.
+pub fun VarlongLen(value: I64) -> I64 {
+	Uvarint64Len(ZigZagEncode64(value))
 }
 
 // --- ZigZag Helpers (Overflow-Free Across Full I32 / I64 Ranges) ---
@@ -122,6 +172,21 @@ def WireWriter {
 	pub fun New() -> WireWriter {
 		let buf: List[U8] = []
 		WireWriter{ buf: buf }
+	}
+
+	/// Creates a `WireWriter` with a 4-byte length-prefix placeholder reserved at offset 0.
+	/// Call `FinishFramed()` after writing the payload to backfill the big-endian length in place.
+	pub fun NewFramed() -> WireWriter {
+		var w = WireWriter.New()
+		w.WriteI32(0 as I32)
+		w
+	}
+
+	/// Backfills the 4-byte big-endian frame length prefix reserved by `NewFramed()` and returns the buffer.
+	pub fun FinishFramed(var self) -> List[U8] {
+		let payloadLen = self.buf.Len() - 4
+		self.PutI32At(0, payloadLen as I32)
+		self.buf
 	}
 
 	/// Returns the current number of bytes written.
@@ -207,23 +272,18 @@ def WireWriter {
 	}
 
 	/// Appends raw bytes without any length prefix.
-
 	pub fun WriteRawBytes(var self, src: List[U8]) {
-		var i: I64 = 0
-		for i < src.Len() {
-			self.buf.Push(src[i])
-			i += 1
-		}
+		AppendBytesRange(self.buf, src, 0, src.Len())
+	}
+
+	/// Appends `src[start..end]` without any length prefix.
+	pub fun WriteRawBytesRange(var self, src: List[U8], start: I64, end: I64) {
+		AppendBytesRange(self.buf, src, start, end)
 	}
 
 	/// Appends raw UTF-8 string bytes without any length prefix.
-
 	pub fun WriteRawString(var self, s: String) {
-		var i: I64 = 0
-		for i < s.Len() {
-			self.buf.Push(s.ByteAt(i))
-			i += 1
-		}
+		AppendStringBytes(self.buf, s)
 	}
 
 	/// Appends an unsigned 32-bit base-128 varint (`UNSIGNED_VARINT`).

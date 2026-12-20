@@ -9,6 +9,15 @@ import std.net
 import std.time
 
 pub const DEFAULT_KAFKA_PORT: I64 = 9092
+const DEFAULT_CONNECT_TIMEOUT_MS: I64 = 10000
+const DEFAULT_READ_TIMEOUT_MS: I64 = 30000
+const DEFAULT_WRITE_TIMEOUT_MS: I64 = 30000
+const DEFAULT_PRODUCE_TIMEOUT_MS: I32 = 10000 as I32
+const DEFAULT_FETCH_MAX_WAIT_MS: I32 = 500 as I32
+const DEFAULT_FETCH_MAX_BYTES: I32 = 1048576 as I32
+const KAFKA_RECV_CHUNK_SIZE: I64 = 16384
+const KAFKA_SEND_CHUNK_SIZE: I64 = 65536
+const READ_BUF_COMPACT_THRESHOLD: I64 = 4096
 
 pub struct KafkaConfig {
 	pub host: String
@@ -16,6 +25,7 @@ pub struct KafkaConfig {
 	pub clientId: String
 	pub connectTimeoutMs: I64
 	pub readTimeoutMs: I64
+	pub writeTimeoutMs: I64
 	pub acks: I16
 	pub produceTimeoutMs: I32
 	pub fetchMaxWaitMs: I32
@@ -26,7 +36,13 @@ pub struct KafkaConfig {
 def KafkaConfig {
 	/// Default Apache Kafka broker TCP port.
 
+	/// Default client timeouts and buffer sizing constants.
+
 	/// Configuration parameters for `KafkaClient`, `Producer`, and `Consumer`.
+	///
+	/// Note: `std.net.TcpStream.Connect` does not currently support a connect-phase timeout;
+	/// `connectTimeoutMs` is retained for forward compatibility while `readTimeoutMs` and
+	/// `writeTimeoutMs` configure socket read and write deadlines.
 
 	/// Returns default configuration targeting `127.0.0.1:9092`.
 	pub fun Default() -> KafkaConfig {
@@ -34,74 +50,61 @@ def KafkaConfig {
 			host: "127.0.0.1"
 			port: DEFAULT_KAFKA_PORT
 			clientId: "lin-kafka"
-			connectTimeoutMs: 10000
-			readTimeoutMs: 30000
+			connectTimeoutMs: DEFAULT_CONNECT_TIMEOUT_MS
+			readTimeoutMs: DEFAULT_READ_TIMEOUT_MS
+			writeTimeoutMs: DEFAULT_WRITE_TIMEOUT_MS
 			acks: ACKS_LEADER
-			produceTimeoutMs: 10000 as I32
-			fetchMaxWaitMs: 500 as I32
+			produceTimeoutMs: DEFAULT_PRODUCE_TIMEOUT_MS
+			fetchMaxWaitMs: DEFAULT_FETCH_MAX_WAIT_MS
 			fetchMinBytes: 1 as I32
-			fetchMaxBytes: 1048576 as I32
+			fetchMaxBytes: DEFAULT_FETCH_MAX_BYTES
 		}
 	}
 
 	/// Creates a `KafkaConfig` for `host:port`.
-
 	pub fun New(host: String, port: I64) -> KafkaConfig {
-		let h = if host == "" { "127.0.0.1" } else { host }
-		let p = if port <= 0 { DEFAULT_KAFKA_PORT } else { port }
-		KafkaConfig{
-			host: h
-			port: p
-			clientId: "lin-kafka"
-			connectTimeoutMs: 10000
-			readTimeoutMs: 30000
-			acks: ACKS_LEADER
-			produceTimeoutMs: 10000 as I32
-			fetchMaxWaitMs: 500 as I32
-			fetchMinBytes: 1 as I32
-			fetchMaxBytes: 1048576 as I32
+		var cfg = KafkaConfig.Default()
+		if host != "" {
+			cfg.host = host
 		}
+		if port > 0 {
+			cfg.port = port
+		}
+		cfg
 	}
 
 	/// Parses a broker address string (`"host:port"`, `"host"`, or `"kafka://host:port"`).
-
 	pub fun FromAddr(addr: String) -> KafkaConfig ! KafkaError {
 		let pair = try ParseBrokerAddr(addr)
 		.Ok(KafkaConfig.New(pair.0, pair.1))
 	}
 
 	/// Returns a copy with a custom `clientId`.
-
 	pub fun WithClientId(self, clientId: String) -> KafkaConfig {
-		KafkaConfig{
-			host: self.host
-			port: self.port
-			clientId: clientId
-			connectTimeoutMs: self.connectTimeoutMs
-			readTimeoutMs: self.readTimeoutMs
-			acks: self.acks
-			produceTimeoutMs: self.produceTimeoutMs
-			fetchMaxWaitMs: self.fetchMaxWaitMs
-			fetchMinBytes: self.fetchMinBytes
-			fetchMaxBytes: self.fetchMaxBytes
-		}
+		var copy = self
+		copy.clientId = clientId
+		copy
 	}
 
 	/// Returns a copy with a custom `acks` mode (`ACKS_NONE`, `ACKS_LEADER`, `ACKS_ALL`).
-
 	pub fun WithAcks(self, acks: I16) -> KafkaConfig {
-		KafkaConfig{
-			host: self.host
-			port: self.port
-			clientId: self.clientId
-			connectTimeoutMs: self.connectTimeoutMs
-			readTimeoutMs: self.readTimeoutMs
-			acks: acks
-			produceTimeoutMs: self.produceTimeoutMs
-			fetchMaxWaitMs: self.fetchMaxWaitMs
-			fetchMinBytes: self.fetchMinBytes
-			fetchMaxBytes: self.fetchMaxBytes
-		}
+		var copy = self
+		copy.acks = acks
+		copy
+	}
+
+	/// Returns a copy with a custom socket `readTimeoutMs`.
+	pub fun WithReadTimeoutMs(self, readTimeoutMs: I64) -> KafkaConfig {
+		var copy = self
+		copy.readTimeoutMs = readTimeoutMs
+		copy
+	}
+
+	/// Returns a copy with a custom socket `writeTimeoutMs`.
+	pub fun WithWriteTimeoutMs(self, writeTimeoutMs: I64) -> KafkaConfig {
+		var copy = self
+		copy.writeTimeoutMs = writeTimeoutMs
+		copy
 	}
 }
 
@@ -151,19 +154,42 @@ pub fun ParseBrokerAddr(addr: String) -> struct(String, I64) ! KafkaError {
 }
 
 fun SendAllKafka(stream: net.TcpStream, bytes: List[U8]) -> Unit ! KafkaError {
-	let data = BytesToString(bytes)
-	var offset: I64 = 0
-	for offset < data.Len() {
-		let sent = match stream.Send(data.Slice(offset, data.Len())) {
-			.Ok(n) => n
-			.Err(e) => return .Err(KafkaError.Client("kafka: tcp send failed: " + e))
+	let total = bytes.Len()
+	if total == 0 { return .Ok(.()) }
+	var pos: I64 = 0
+	for pos < total {
+		let end = if pos + KAFKA_SEND_CHUNK_SIZE < total { pos + KAFKA_SEND_CHUNK_SIZE } else { total }
+		let chunk = BytesToStringRange(bytes, pos, end)
+		var off: I64 = 0
+		for off < chunk.Len() {
+			let piece = if off == 0 { chunk } else { chunk.Slice(off, chunk.Len()) }
+			let sent = match stream.Send(piece) {
+				.Ok(n) => n
+				.Err(e) => return .Err(KafkaError.Transport("kafka: tcp send failed: " + e))
+			}
+			if sent <= 0 {
+				return .Err(KafkaError.Transport("kafka: socket closed during write"))
+			}
+			off += sent
 		}
-		if sent <= 0 {
-			return .Err(KafkaError.Client("kafka: socket closed during write"))
-		}
-		offset += sent
+		pos = end
 	}
 	.Ok(.())
+}
+
+pub struct ProduceItem {
+	pub topic: String
+	pub partition: I32
+	pub records: List[Record]
+}
+
+def ProduceItem {
+	/// A single topic/partition record batch for pipelined produce requests.
+
+	/// Constructs a `ProduceItem`.
+	pub fun New(topic: String, partition: I32, records: List[Record]) -> ProduceItem {
+		ProduceItem{ topic: topic; partition: partition; records: records }
+	}
 }
 
 pub struct KafkaClient {
@@ -198,8 +224,9 @@ def KafkaClient {
 		if config.readTimeoutMs > 0 {
 			stream.SetReadTimeoutMs(config.readTimeoutMs)
 		}
-		if config.connectTimeoutMs > 0 {
-			stream.SetWriteTimeoutMs(config.connectTimeoutMs)
+		let writeTimeout = if config.writeTimeoutMs > 0 { config.writeTimeoutMs } else { config.readTimeoutMs }
+		if writeTimeout > 0 {
+			stream.SetWriteTimeoutMs(writeTimeout)
 		}
 		.Ok(KafkaClient.FromStream(stream, config))
 	}
@@ -249,14 +276,14 @@ def KafkaClient {
 			self.readPos = 0
 			return
 		}
-		if self.readPos >= 4096 && self.readPos * 2 >= self.readBuf.Len() {
+		if self.readPos >= READ_BUF_COMPACT_THRESHOLD && self.readPos * 2 >= self.readBuf.Len() {
 			self.readBuf = SliceBytes(self.readBuf, self.readPos, self.readBuf.Len())
 			self.readPos = 0
 		}
 	}
 
 	fun WriteFrame(var self, frame: List[U8]) -> Unit ! KafkaError {
-		if self.closed { return .Err(KafkaError.Client("kafka: client is closed")) }
+		if self.closed { return .Err(KafkaError.Transport("kafka: client is closed")) }
 		if let .Err(e) = SendAllKafka(self.stream, frame) {
 			self.Close()
 			return .Err(e)
@@ -265,13 +292,13 @@ def KafkaClient {
 	}
 
 	fun ReadFrame(var self) -> List[U8] ! KafkaError {
-		if self.closed { return .Err(KafkaError.Client("kafka: client is closed")) }
+		if self.closed { return .Err(KafkaError.Transport("kafka: client is closed")) }
 		for {
 			let unframed = match UnframeKafkaPacket(self.readBuf, self.readPos) {
 				.Ok(v) => v
 				.Err(e) => {
 					self.Close()
-					return .Err(KafkaError.Client(e))
+					return .Err(KafkaError.Codec(e))
 				}
 			}
 			match unframed {
@@ -281,43 +308,71 @@ def KafkaClient {
 					return .Ok(pair.0)
 				}
 				.None => {
-					let chunk = match self.stream.Recv(16384) {
+					let chunk = match self.stream.Recv(KAFKA_RECV_CHUNK_SIZE) {
 						.Ok(c) => c
 						.Err(e) => {
 							self.Close()
-							return .Err(KafkaError.Client("kafka: tcp recv failed: " + e))
+							return .Err(KafkaError.Transport("kafka: tcp recv failed: " + e))
 						}
 					}
 					if chunk.Len() == 0 {
 						self.Close()
-						return .Err(KafkaError.Client("kafka: unexpected EOF from broker"))
+						return .Err(KafkaError.Transport("kafka: unexpected EOF from broker"))
 					}
-					var i: I64 = 0
-					for i < chunk.Len() {
-						self.readBuf.Push(chunk.ByteAt(i))
-						i += 1
-					}
+					AppendStringBytes(self.readBuf, chunk)
 				}
 			}
 		}
-		.Err(KafkaError.Client("kafka: connection closed"))
+		.Err(KafkaError.Transport("kafka: connection closed"))
 	}
 
 	fun RoundTrip(var self, frame: List[U8], expectedCorrelationId: I32) -> List[U8] ! KafkaError {
 		try self.WriteFrame(frame)
 		let payload = try self.ReadFrame()
 		if payload.Len() < 4 {
-			return .Err(KafkaError.Client("kafka: response frame too short for correlation_id"))
+			return .Err(KafkaError.Codec("kafka: response frame too short for correlation_id"))
 		}
 		var r = WireReader.FromRange(payload, 0, 4)
 		let gotCid = match r.ReadI32() {
 			.Ok(v) => v
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(KafkaError.Codec(e))
 		}
 		if gotCid != expectedCorrelationId {
-			return .Err(KafkaError.Client("kafka: correlation_id mismatch (expected " + I64ToString(expectedCorrelationId as I64) + ", got " + I64ToString(gotCid as I64) + ")"))
+			return .Err(KafkaError.Codec("kafka: correlation_id mismatch (expected " + I64ToString(expectedCorrelationId as I64) + ", got " + I64ToString(gotCid as I64) + ")"))
 		}
 		.Ok(payload)
+	}
+
+	/// Pipelines multiple framed Kafka requests on the same TCP connection (sending all frames
+	/// before awaiting responses) and verifies each response's `correlationId` in order.
+	pub fun RoundTripPipeline(var self, frames: List[List[U8]], expectedCorrelationIds: List[I32]) -> List[List[U8]] ! KafkaError {
+		if frames.Len() != expectedCorrelationIds.Len() {
+			return .Err(KafkaError.Client("kafka: RoundTripPipeline frames and correlationIds length mismatch"))
+		}
+		var i: I64 = 0
+		for i < frames.Len() {
+			try self.WriteFrame(frames[i])
+			i += 1
+		}
+		let payloads: List[List[U8]] = []
+		i = 0
+		for i < expectedCorrelationIds.Len() {
+			let payload = try self.ReadFrame()
+			if payload.Len() < 4 {
+				return .Err(KafkaError.Codec("kafka: pipelined response frame too short for correlation_id"))
+			}
+			var r = WireReader.FromRange(payload, 0, 4)
+			let gotCid = match r.ReadI32() {
+				.Ok(v) => v
+				.Err(e) => return .Err(KafkaError.Codec(e))
+			}
+			if gotCid != expectedCorrelationIds[i] {
+				return .Err(KafkaError.Codec("kafka: pipelined correlation_id mismatch (expected " + I64ToString(expectedCorrelationIds[i] as I64) + ", got " + I64ToString(gotCid as I64) + ")"))
+			}
+			payloads.Push(payload)
+			i += 1
+		}
+		.Ok(payloads)
 	}
 
 	/// Queries broker-supported API versions (`ApiVersions` v3 with automatic v0 fallback).
@@ -540,26 +595,109 @@ def KafkaClient {
 		.Ok(part)
 	}
 
-	/// Fetches records starting at `offset` from `(topic, partition)` using `Fetch` v5.
+	/// Pipelines multiple `Produce` v5 requests in flight over the same TCP connection.
+	pub fun ProducePipelined(var self, items: List[ProduceItem]) -> List[ProducePartitionResult] ! KafkaError {
+		if items.Len() == 0 {
+			let empty: List[ProducePartitionResult] = []
+			return .Ok(empty)
+		}
+		let nowMs = time.SystemTime.Now().UnixMillis()
+		let frames: List[List[U8]] = []
+		let cids: List[I32] = []
+		var i: I64 = 0
+		for i < items.Len() {
+			let item = items[i]
+			if item.records.Len() == 0 {
+				return .Err(KafkaError.Client("kafka: ProducePipelined item requires at least one record"))
+			}
+			let batch = RecordBatch.FromRecords(item.records, nowMs)
+			let encodedBatch = batch.Encode()
+			let cid = self.AllocCorrelationId()
+			let req = ProduceRequest{
+				transactionalId: .None
+				acks: self.config.acks
+				timeoutMs: self.config.produceTimeoutMs
+				topicData: [ProduceTopicData{
+				name: item.topic
+				partitions: [ProducePartitionData{ index: item.partition; records: encodedBatch }]
+			}]
+			}
+			let frame = match EncodeProduceRequest(5 as I16, cid, .Some(self.config.clientId), req) {
+				.Ok(f) => f
+				.Err(e) => return .Err(KafkaError.Codec(e))
+			}
+			frames.Push(frame)
+			cids.Push(cid)
+			i += 1
+		}
 
+		if self.config.acks == ACKS_NONE {
+			let results: List[ProducePartitionResult] = []
+			i = 0
+			for i < frames.Len() {
+				try self.WriteFrame(frames[i])
+				results.Push(ProducePartitionResult{
+					index: items[i].partition
+					errorCode: .None
+					baseOffset: -1
+					logAppendTimeMs: -1
+					logStartOffset: -1
+				})
+				i += 1
+			}
+			return .Ok(results)
+		}
+
+		let payloads = try self.RoundTripPipeline(frames, cids)
+		let results: List[ProducePartitionResult] = []
+		i = 0
+		for i < payloads.Len() {
+			let resp = match DecodeProduceResponse(5 as I16, payloads[i]) {
+				.Ok(r) => r
+				.Err(e) => return .Err(KafkaError.Codec(e))
+			}
+			if resp.responses.Len() == 0 || resp.responses[0].partitions.Len() == 0 {
+				return .Err(KafkaError.Codec("kafka: empty pipelined Produce response"))
+			}
+			let part = resp.responses[0].partitions[0]
+			if !part.errorCode.IsOk() {
+				return .Err(KafkaError.Protocol(part.errorCode, "kafka: Produce failed for " + items[i].topic))
+			}
+			results.Push(part)
+			i += 1
+		}
+		.Ok(results)
+	}
+
+	/// Fetches records starting at `offset` from `(topic, partition)` using `Fetch` v5.
 	pub fun Fetch(var self, topic: String, partition: I32, offset: I64, maxBytes: I32) -> FetchPartitionResult ! KafkaError {
+		self.FetchInternal(topic, partition, offset, maxBytes, true)
+	}
+
+	/// Fetches batches starting at `offset` from `(topic, partition)` without flattening
+	/// `part.batches` into `part.records`. Iterate `part.batches` or use `ForEachFetchRecord`.
+	pub fun FetchBatches(var self, topic: String, partition: I32, offset: I64, maxBytes: I32) -> FetchPartitionResult ! KafkaError {
+		self.FetchInternal(topic, partition, offset, maxBytes, false)
+	}
+
+	fun FetchInternal(var self, topic: String, partition: I32, offset: I64, maxBytes: I32, flatten: Bool) -> FetchPartitionResult ! KafkaError {
 		let limit = if maxBytes <= 0 as I32 { self.config.fetchMaxBytes } else { maxBytes }
 		let cid = self.AllocCorrelationId()
 		let req = FetchRequest.Single(topic, partition, offset, self.config.fetchMaxWaitMs, self.config.fetchMinBytes, limit)
 		let frame = match EncodeFetchRequest(5 as I16, cid, .Some(self.config.clientId), req) {
 			.Ok(f) => f
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(KafkaError.Codec(e))
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeFetchResponse(5 as I16, payload) {
+		let resp = match if flatten { DecodeFetchResponse(5 as I16, payload) } else { DecodeFetchResponseBatches(5 as I16, payload) } {
 			.Ok(r) => r
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(KafkaError.Codec(e))
 		}
 		if !resp.errorCode.IsOk() {
 			return .Err(KafkaError.Protocol(resp.errorCode, "kafka: Fetch failed"))
 		}
 		if resp.responses.Len() == 0 || resp.responses[0].partitions.Len() == 0 {
-			return .Err(KafkaError.Client("kafka: empty Fetch response"))
+			return .Err(KafkaError.Codec("kafka: empty Fetch response"))
 		}
 		let part = resp.responses[0].partitions[0]
 		if !part.errorCode.IsOk() {
@@ -718,10 +856,27 @@ def Producer {
 	}
 
 	/// Produces a batch of records to `defaultTopic` on `partition`, returning the batch's base offset.
-
 	pub fun SendBatch(var self, partition: I32, records: List[Record]) -> I64 ! KafkaError {
 		let res = try self.client.ProduceBatch(self.defaultTopic, partition, records)
 		.Ok(res.baseOffset)
+	}
+
+	/// Pipelines multiple record batches in flight to `defaultTopic` on `partition`, returning each batch's base offset.
+	pub fun SendPipelined(var self, partition: I32, batches: List[List[Record]]) -> List[I64] ! KafkaError {
+		let items: List[ProduceItem] = []
+		var i: I64 = 0
+		for i < batches.Len() {
+			items.Push(ProduceItem.New(self.defaultTopic, partition, batches[i]))
+			i += 1
+		}
+		let parts = try self.client.ProducePipelined(items)
+		let offsets: List[I64] = []
+		i = 0
+		for i < parts.Len() {
+			offsets.Push(parts[i].baseOffset)
+			i += 1
+		}
+		.Ok(offsets)
 	}
 
 	/// Closes the underlying `KafkaClient`.
