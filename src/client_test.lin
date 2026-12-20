@@ -1112,6 +1112,8 @@ fun TestConfigTimeoutsAndPipelinedProduceFetchBatches(t: ^testing.Test) {
 	}
 	t.Equal(legacyCfg.writeTimeoutMs, 0)
 	t.Equal(legacyCfg.readTimeoutMs, 4500)
+	t.Equal(legacyCfg.maxFrameBytes, 0)
+	t.Equal(legacyCfg.EffectiveMaxFrameBytes(), DEFAULT_MAX_FRAME_BYTES)
 
 	// KF-8 & KF-4: verify pipelined produce (multi-correlationId) and FetchBatches / ForEachFetchRecord
 	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
@@ -1184,6 +1186,109 @@ fun TestConfigTimeoutsAndPipelinedProduceFetchBatches(t: ^testing.Test) {
 	producer.Close()
 	_ = srvTask.Join()
 	listener.Close()
+}
+
+@Test
+fun TestClientMaxFrameBytesStructuredErrors(t: ^testing.Test) {
+	let defaultCfg = KafkaConfig.Default()
+	t.Equal(defaultCfg.maxFrameBytes, DEFAULT_MAX_FRAME_BYTES)
+	t.Equal(defaultCfg.EffectiveMaxFrameBytes(), DEFAULT_MAX_FRAME_BYTES)
+	let customCfg = KafkaConfig.New("127.0.0.1", 9092).WithMaxFrameBytes(64)
+	t.Equal(customCfg.maxFrameBytes, 64)
+	t.Equal(customCfg.EffectiveMaxFrameBytes(), 64)
+
+	// Outgoing oversized frame is rejected before writing with structured CorruptMessage.
+	var outListener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("outListener failed: " + e)
+			return
+		}
+	}
+	let outPort = outListener.Port()
+	let outSrv = spawn {
+		if let .Ok(s) = outListener.Accept() {
+			var st = s
+			_ = st.Recv(64)
+			st.Close()
+		}
+		0
+	}
+	let outCfg = KafkaConfig.New("127.0.0.1", outPort).WithMaxFrameBytes(4).WithReadTimeoutMs(2000).WithWriteTimeoutMs(2000)
+	var outClient = match KafkaClient.ConnectConfig(outCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectConfig failed: " + e.ToString())
+			_ = outSrv.Join()
+			outListener.Close()
+			return
+		}
+	}
+	let oversizedFrame = FrameKafkaPacket(StringToBytes("12345"))
+	match outClient.RoundTripPipeline([oversizedFrame], [1 as I32]) {
+		.Ok(_) => t.Fail("oversized outgoing frame must fail")
+		.Err(e) => {
+			t.Assert(e.code == .CorruptMessage, "outgoing limit must be CorruptMessage, got " + e.ToString())
+			t.Assert(e.ErrorCode() != .None, "outgoing limit must expose structured error code")
+			t.Assert(e.message.Contains("outgoing"), "outgoing error must mention outgoing frame: " + e.message)
+			t.Assert(e.message.Contains("exceeds max 4"), "outgoing error must mention limit: " + e.message)
+		}
+	}
+	outClient.Close()
+	_ = outSrv.Join()
+	outListener.Close()
+
+	// Incoming frame header larger than configured max fails with structured CorruptMessage
+	// before allocating/waiting for the oversized payload.
+	var inListener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("inListener failed: " + e)
+			return
+		}
+	}
+	let inPort = inListener.Port()
+	let inSrv = spawn {
+		if let .Ok(s) = inListener.Accept() {
+			var st = s
+			let buf: List[U8] = []
+			match MockReadFrame(st, buf) {
+				.Some(_) => {}
+				.None => {
+					st.Close()
+					return 0
+				}
+			}
+			var hdrW = WireWriter.New()
+			hdrW.WriteI32(65 as I32)
+			_ = SendAllKafka(st, hdrW.Bytes())
+			time.SleepMillis(50)
+			st.Close()
+		}
+		0
+	}
+	let inCfg = KafkaConfig.New("127.0.0.1", inPort).WithMaxFrameBytes(64).WithReadTimeoutMs(2000).WithWriteTimeoutMs(2000)
+	var inClient = match KafkaClient.ConnectConfig(inCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectConfig failed: " + e.ToString())
+			_ = inSrv.Join()
+			inListener.Close()
+			return
+		}
+	}
+	match inClient.ApiVersions() {
+		.Ok(_) => t.Fail("oversized incoming frame must fail")
+		.Err(e) => {
+			t.Assert(e.code == .CorruptMessage, "incoming limit must be CorruptMessage, got " + e.ToString())
+			t.Assert(e.ErrorCode() != .None, "incoming limit must expose structured error code")
+			t.Assert(e.message.Contains("exceeds max 64"), "incoming error must mention limit: " + e.message)
+			t.Assert(inClient.IsClosed(), "client must close after oversized incoming frame")
+		}
+	}
+	inClient.Close()
+	_ = inSrv.Join()
+	inListener.Close()
 }
 
 // --- Optional Live Kafka / Redpanda Integration Test (guarded by LIN_KAFKA_TEST_ADDR) ---

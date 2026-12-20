@@ -2,6 +2,15 @@
 
 import std.testing
 
+fun ExpectCorruptCodecError(t: ^testing.Test, label: String, e: KafkaError) {
+	t.Assert(e.code == .CorruptMessage, label + ": expected CorruptMessage, got " + e.ToString())
+	t.Assert(!e.isProtocolError, label + ": codec error must not be a broker protocol error")
+	match e.ErrorCode() {
+		.Some(c) => t.Assert(c == .CorruptMessage, label + ": ErrorCode expected CorruptMessage")
+		.None => t.Fail(label + ": expected structured CorruptMessage, got .None")
+	}
+}
+
 // --- RFC 3720 CRC32C Vectors ---
 
 @Test
@@ -957,6 +966,248 @@ fun TestStructuredProtocolErrorsAndWireStringBulk(t: ^testing.Test) {
 			t.Assert(e.code == .CorruptMessage, "expected CorruptMessage on encode failure")
 			t.Assert(e.ErrorCode() != .None, "expected code on encode failure")
 		}
+	}
+}
+
+@Test
+fun TestKafkaErrorCodeOptionFlattening(t: ^testing.Test) {
+	// Client error carries no structured code.
+	match KafkaError.Client("boom").ErrorCode() {
+		.None => {}
+		.Some(_) => t.Fail("client error must expose .None code")
+	}
+	// Protocol error with success/None code must return Option .None, never .Some(.None).
+	match KafkaError.Protocol(.None, "ok-coded protocol error").ErrorCode() {
+		.None => {}
+		.Some(c) => t.Fail("expected .None for KafkaErrorCode.None, got " + c.Name())
+	}
+	match KafkaError.FromWireCode(0 as I16, "ok").ErrorCode() {
+		.None => {}
+		.Some(c) => t.Fail("expected .None for wire code 0, got " + c.Name())
+	}
+	// Non-success known code returns Some(code).
+	match KafkaError.Protocol(.UnknownTopicOrPartition, "missing").ErrorCode() {
+		.Some(c) => t.Assert(c == .UnknownTopicOrPartition, "expected UnknownTopicOrPartition")
+		.None => t.Fail("expected Some for UnknownTopicOrPartition")
+	}
+	// Unknown numeric code is preserved rather than flattened to None.
+	match KafkaError.FromWireCode(999 as I16, "mystery").ErrorCode() {
+		.Some(c) => {
+			t.Assert(c == .Unknown(999 as I16), "unknown numeric code preserved")
+			t.Assert(c.Code() == 999 as I16, "unknown code numeric value")
+			t.Assert(!c.IsOk(), "unknown code must not be ok")
+		}
+		.None => t.Fail("expected Some(Unknown(999))")
+	}
+	// Codec/transport structured codes stay exposed.
+	match KafkaError.Codec("bad").ErrorCode() {
+		.Some(c) => t.Assert(c == .CorruptMessage, "Codec -> CorruptMessage")
+		.None => t.Fail("expected CorruptMessage")
+	}
+	match KafkaError.Transport("eof").ErrorCode() {
+		.Some(c) => t.Assert(c == .NetworkException, "Transport -> NetworkException")
+		.None => t.Fail("expected NetworkException")
+	}
+}
+
+@Test
+fun TestFrameSizeLimitsAndBoundaries(t: ^testing.Test) {
+	// Boundary with explicit small limit.
+	let payload = [1 as U8, 2 as U8, 3 as U8, 4 as U8]
+	match FrameKafkaPacketWithLimit(payload, 4) {
+		.Ok(framed) => t.Equal(framed.Len(), 8)
+		.Err(e) => t.Fail("exact-limit frame must succeed: " + e.ToString())
+	}
+	match FrameKafkaPacketWithLimit(payload, 3) {
+		.Ok(_) => t.Fail("oversized outgoing frame must fail")
+		.Err(e) => {
+			ExpectCorruptCodecError(t, "FrameKafkaPacketWithLimit", e)
+			t.Assert(e.message.Contains("exceeds max 3"), "unexpected outgoing limit error: " + e.message)
+		}
+	}
+
+	let framed = FrameKafkaPacket(payload)
+	match UnframeKafkaPacketWithError(framed, 0, 4) {
+		.Ok(.Some(pair)) => {
+			t.Assert(BytesEqual(pair.0, payload), "payload mismatch at exact limit")
+			t.Equal(pair.1, 8)
+		}
+		.Ok(.None) => t.Fail("complete exact-limit frame should decode")
+		.Err(e) => t.Fail("exact-limit frame rejected: " + e.ToString())
+	}
+	match UnframeKafkaPacketWithError(framed, 0, 3) {
+		.Ok(_) => t.Fail("oversized incoming frame must fail")
+		.Err(e) => {
+			ExpectCorruptCodecError(t, "UnframeKafkaPacketWithError", e)
+			t.Assert(e.message.Contains("exceeds max 3"), "unexpected incoming limit error: " + e.message)
+		}
+	}
+
+	// Negative frame length returns explicit structured error; legacy wrapper still returns String.
+	var negW = WireWriter.New()
+	negW.WriteI32(-1 as I32)
+	match UnframeKafkaPacketWithError(negW.Bytes(), 0, 64) {
+		.Err(e) => {
+			ExpectCorruptCodecError(t, "UnframeKafkaPacketWithError negative", e)
+			t.Assert(e.message.Contains("negative frame size"), "unexpected negative message: " + e.message)
+		}
+		_ => t.Fail("negative frame length must fail")
+	}
+	match UnframeKafkaPacket(negW.Bytes(), 0) {
+		.Err(e) => t.Assert(e.Contains("negative frame size"), "legacy negative frame error mismatch: " + e)
+		_ => t.Fail("legacy negative frame length must fail")
+	}
+
+	// Default max boundary: an oversized header is rejected before payload bytes arrive.
+	var overW = WireWriter.New()
+	overW.WriteI32((DEFAULT_MAX_FRAME_BYTES + 1) as I32)
+	match UnframeKafkaPacketWithError(overW.Bytes(), 0, 0) {
+		.Err(e) => {
+			ExpectCorruptCodecError(t, "UnframeKafkaPacketWithError default limit", e)
+			t.Assert(e.message.Contains(I64ToString(DEFAULT_MAX_FRAME_BYTES)), "message must include default limit")
+		}
+		_ => t.Fail("default oversized frame header must fail before payload arrives")
+	}
+	match UnframeKafkaPacket(overW.Bytes(), 0) {
+		.Err(e) => t.Assert(e.Contains("exceeds max"), "legacy default oversize error mismatch: " + e)
+		_ => t.Fail("legacy default oversized frame must fail")
+	}
+
+	// Truncated header and truncated payload request more bytes (.Ok(.None)).
+	match UnframeKafkaPacketWithError([1 as U8, 2 as U8, 3 as U8], 0, 64) {
+		.Ok(.None) => {}
+		_ => t.Fail("truncated header should request more bytes")
+	}
+	match UnframeKafkaPacketWithError([0 as U8, 0 as U8, 0 as U8, 5 as U8, 1 as U8, 2 as U8], 0, 64) {
+		.Ok(.None) => {}
+		_ => t.Fail("truncated payload should request more bytes")
+	}
+
+	// Invalid offsets fail with structured errors.
+	match UnframeKafkaPacketWithError(framed, -1, 64) {
+		.Err(e) => ExpectCorruptCodecError(t, "UnframeKafkaPacketWithError negative offset", e)
+		_ => t.Fail("negative offset must fail")
+	}
+	match UnframeKafkaPacketWithError(framed, 100, 64) {
+		.Err(e) => ExpectCorruptCodecError(t, "UnframeKafkaPacketWithError out-of-range offset", e)
+		_ => t.Fail("out-of-range offset must fail")
+	}
+
+	// Message-size validator boundary.
+	match ValidateKafkaMessageSize([1 as U8, 2 as U8, 3 as U8], 3) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact message limit rejected: " + e)
+	}
+	match ValidateKafkaMessageSize([1 as U8, 2 as U8, 3 as U8], 2) {
+		.Ok(_) => t.Fail("oversized message must fail")
+		.Err(e) => t.Assert(e.Contains("exceeds max 2"), "unexpected message-size error: " + e)
+	}
+
+	// Oversized RecordBatch batchLength rejected before truncation/allocation checks.
+	var bh = WireWriter.New()
+	bh.WriteI64(0)
+	bh.WriteI32((DEFAULT_MAX_FRAME_BYTES + 1) as I32)
+	var z: I64 = 0
+	for z < 49 {
+		bh.WriteU8(0 as U8)
+		z += 1
+	}
+	match DecodeRecordBatchWithError(bh.Bytes()) {
+		.Ok(_) => t.Fail("oversized RecordBatch batchLength must fail")
+		.Err(e) => {
+			ExpectCorruptCodecError(t, "DecodeRecordBatchWithError oversized", e)
+			t.Assert(e.message.Contains("exceeds max"), "unexpected RecordBatch error: " + e.message)
+		}
+	}
+	match DecodeRecordBatchWithError([]) {
+		.Ok(_) => t.Fail("empty RecordBatch must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "DecodeRecordBatchWithError truncated", e)
+	}
+	match DecodeRecordBatchAtWithError([], 0) {
+		.Ok(_) => t.Fail("empty RecordBatchAt must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "DecodeRecordBatchAtWithError truncated", e)
+	}
+	match DecodeRecordBatchAtWithError([], -1) {
+		.Ok(_) => t.Fail("negative start offset must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "DecodeRecordBatchAtWithError negative start", e)
+	}
+}
+
+@Test
+fun TestStructuredProtocolVariantsAndLegacyCompatibility(t: ^testing.Test) {
+	// Every decode *WithError wrapper maps truncated payloads to structured CorruptMessage.
+	match DecodeApiVersionsResponseWithError(3 as I16, []) {
+		.Ok(_) => t.Fail("ApiVersions decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "ApiVersions", e)
+	}
+	match DecodeMetadataResponseWithError(4 as I16, []) {
+		.Ok(_) => t.Fail("Metadata decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "Metadata", e)
+	}
+	match DecodeCreateTopicsResponseWithError(3 as I16, []) {
+		.Ok(_) => t.Fail("CreateTopics decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "CreateTopics", e)
+	}
+	match DecodeDeleteTopicsResponseWithError(3 as I16, []) {
+		.Ok(_) => t.Fail("DeleteTopics decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "DeleteTopics", e)
+	}
+	match DecodeProduceResponseWithError(5 as I16, []) {
+		.Ok(_) => t.Fail("Produce decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "Produce", e)
+	}
+	match DecodeFetchResponseWithError(5 as I16, []) {
+		.Ok(_) => t.Fail("Fetch decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "Fetch", e)
+	}
+	match DecodeFetchResponseBatchesWithError(5 as I16, []) {
+		.Ok(_) => t.Fail("FetchBatches decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "FetchBatches", e)
+	}
+	match DecodeListOffsetsResponseWithError(2 as I16, []) {
+		.Ok(_) => t.Fail("ListOffsets decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "ListOffsets", e)
+	}
+	match DecodeFindCoordinatorResponseWithError(2 as I16, []) {
+		.Ok(_) => t.Fail("FindCoordinator decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "FindCoordinator", e)
+	}
+	match DecodeOffsetCommitResponseWithError(3 as I16, []) {
+		.Ok(_) => t.Fail("OffsetCommit decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "OffsetCommit", e)
+	}
+	match DecodeOffsetFetchResponseWithError(3 as I16, []) {
+		.Ok(_) => t.Fail("OffsetFetch decode must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "OffsetFetch", e)
+	}
+
+	// Encode *WithError wrappers also expose CorruptMessage for validation failures.
+	match EncodeMetadataRequestWithError(99 as I16, 1 as I32, .None, MetadataRequest.New(.None, false)) {
+		.Ok(_) => t.Fail("Metadata encode must fail for unsupported version")
+		.Err(e) => ExpectCorruptCodecError(t, "Metadata encode", e)
+	}
+	match EncodeApiVersionsRequestWithError(-1 as I16, 1 as I32, .None, ApiVersionsRequest.Default()) {
+		.Ok(_) => t.Fail("ApiVersions encode must fail for unsupported version")
+		.Err(e) => ExpectCorruptCodecError(t, "ApiVersions encode", e)
+	}
+
+	// Legacy exports remain ! String for source compatibility.
+	match DecodeFetchResponse(5 as I16, []) {
+		.Ok(_) => t.Fail("legacy Fetch decode must fail")
+		.Err(e) => t.Assert(e.Contains("kafka wire"), "legacy Fetch error mismatch: " + e)
+	}
+
+	// RecordBatch decode structured wrappers preserve CorruptMessage.
+	var badBatch = WireWriter.New()
+	badBatch.WriteI64(0)
+	badBatch.WriteI32(1 as I32)
+	match DecodeRecordBatchesWithError(badBatch.Bytes()) {
+		.Ok(_) => t.Fail("bad RecordBatches must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "DecodeRecordBatchesWithError", e)
+	}
+	match DecodeRecordBatchWithError([]) {
+		.Ok(_) => t.Fail("empty RecordBatch must fail")
+		.Err(e) => ExpectCorruptCodecError(t, "DecodeRecordBatchWithError", e)
 	}
 }
 
