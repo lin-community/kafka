@@ -1,0 +1,445 @@
+//! Canonical Apache Kafka protocol error codes (`KafkaErrorCode`) and
+//! structured client/protocol errors (`KafkaError`).
+//!
+//! Zero OS or external dependencies; compiles on all Lin targets.
+
+/// Canonical Apache Kafka protocol error codes (`INT16`).
+pub enum KafkaErrorCode {
+	UnknownServerError
+	None
+	OffsetOutOfRange
+	CorruptMessage
+	UnknownTopicOrPartition
+	InvalidFetchSize
+	LeaderNotAvailable
+	NotLeaderOrFollower
+	RequestTimedOut
+	BrokerNotAvailable
+	ReplicaNotAvailable
+	MessageTooLarge
+	StaleControllerEpoch
+	OffsetMetadataTooLarge
+	NetworkException
+	CoordinatorLoadInProgress
+	CoordinatorNotAvailable
+	NotCoordinator
+	InvalidTopicException
+	RecordListTooLarge
+	NotEnoughReplicas
+	NotEnoughReplicasAfterAppend
+	InvalidRequiredAcks
+	IllegalGeneration
+	InconsistentGroupProtocol
+	InvalidGroupId
+	UnknownMemberId
+	InvalidSessionTimeout
+	RebalanceInProgress
+	InvalidCommitOffsetSize
+	TopicAuthorizationFailed
+	GroupAuthorizationFailed
+	ClusterAuthorizationFailed
+	InvalidTimestamp
+	UnsupportedSaslMechanism
+	IllegalSaslState
+	UnsupportedVersion
+	TopicAlreadyExists
+	InvalidPartitions
+	InvalidReplicationFactor
+	InvalidReplicaAssignment
+	InvalidConfig
+	NotController
+	InvalidRequest
+	UnsupportedForMessageFormat
+	PolicyViolation
+	OutOfOrderSequenceNumber
+	DuplicateSequenceNumber
+	InvalidProducerEpoch
+	InvalidTxnState
+	InvalidProducerIdMapping
+	InvalidTransactionTimeout
+	ConcurrentTransactions
+	TransactionCoordinatorFenced
+	TransactionalIdAuthorizationFailed
+	SecurityDisabled
+	OperationNotAttempted
+	KafkaStorageError
+	LogDirNotFound
+	SaslAuthenticationFailed
+	UnknownProducerId
+	ReassignmentInProgress
+	DelegationTokenAuthDisabled
+	DelegationTokenNotFound
+	DelegationTokenOwnerMismatch
+	DelegationTokenRequestNotAllowed
+	DelegationTokenAuthorizationFailed
+	DelegationTokenExpired
+	InvalidPrincipalType
+	NonEmptyGroup
+	GroupIdNotFound
+	FetchSessionIdNotFound
+	InvalidFetchSessionEpoch
+	ListenerNotFound
+	TopicDeletionDisabled
+	FencedLeaderEpoch
+	UnknownLeaderEpoch
+	UnsupportedCompressionType
+	StaleBrokerEpoch
+	OffsetNotAvailable
+	MemberIdRequired
+	PreferredLeaderNotAvailable
+	GroupMaxSizeReached
+	FencedInstanceId
+	Unknown(I16)
+}
+
+def KafkaErrorCode {
+	/// Decodes a signed 16-bit Kafka wire error code into a `KafkaErrorCode`.
+	pub fun FromCode(code: I16) -> KafkaErrorCode {
+		let c = code as I64
+		if c == -1 { return .UnknownServerError }
+		if c == 0 { return .None }
+		if c == 1 { return .OffsetOutOfRange }
+		if c == 2 { return .CorruptMessage }
+		if c == 3 { return .UnknownTopicOrPartition }
+		if c == 4 { return .InvalidFetchSize }
+		if c == 5 { return .LeaderNotAvailable }
+		if c == 6 { return .NotLeaderOrFollower }
+		if c == 7 { return .RequestTimedOut }
+		if c == 8 { return .BrokerNotAvailable }
+		if c == 9 { return .ReplicaNotAvailable }
+		if c == 10 { return .MessageTooLarge }
+		if c == 11 { return .StaleControllerEpoch }
+		if c == 12 { return .OffsetMetadataTooLarge }
+		if c == 13 { return .NetworkException }
+		if c == 14 { return .CoordinatorLoadInProgress }
+		if c == 15 { return .CoordinatorNotAvailable }
+		if c == 16 { return .NotCoordinator }
+		if c == 17 { return .InvalidTopicException }
+		if c == 18 { return .RecordListTooLarge }
+		if c == 19 { return .NotEnoughReplicas }
+		if c == 20 { return .NotEnoughReplicasAfterAppend }
+		if c == 21 { return .InvalidRequiredAcks }
+		if c == 22 { return .IllegalGeneration }
+		if c == 23 { return .InconsistentGroupProtocol }
+		if c == 24 { return .InvalidGroupId }
+		if c == 25 { return .UnknownMemberId }
+		if c == 26 { return .InvalidSessionTimeout }
+		if c == 27 { return .RebalanceInProgress }
+		if c == 28 { return .InvalidCommitOffsetSize }
+		if c == 29 { return .TopicAuthorizationFailed }
+		if c == 30 { return .GroupAuthorizationFailed }
+		if c == 31 { return .ClusterAuthorizationFailed }
+		if c == 32 { return .InvalidTimestamp }
+		if c == 33 { return .UnsupportedSaslMechanism }
+		if c == 34 { return .IllegalSaslState }
+		if c == 35 { return .UnsupportedVersion }
+		if c == 36 { return .TopicAlreadyExists }
+		if c == 37 { return .InvalidPartitions }
+		if c == 38 { return .InvalidReplicationFactor }
+		if c == 39 { return .InvalidReplicaAssignment }
+		if c == 40 { return .InvalidConfig }
+		if c == 41 { return .NotController }
+		if c == 42 { return .InvalidRequest }
+		if c == 43 { return .UnsupportedForMessageFormat }
+		if c == 44 { return .PolicyViolation }
+		if c == 45 { return .OutOfOrderSequenceNumber }
+		if c == 46 { return .DuplicateSequenceNumber }
+		if c == 47 { return .InvalidProducerEpoch }
+		if c == 48 { return .InvalidTxnState }
+		if c == 49 { return .InvalidProducerIdMapping }
+		if c == 50 { return .InvalidTransactionTimeout }
+		if c == 51 { return .ConcurrentTransactions }
+		if c == 52 { return .TransactionCoordinatorFenced }
+		if c == 53 { return .TransactionalIdAuthorizationFailed }
+		if c == 54 { return .SecurityDisabled }
+		if c == 55 { return .OperationNotAttempted }
+		if c == 56 { return .KafkaStorageError }
+		if c == 57 { return .LogDirNotFound }
+		if c == 58 { return .SaslAuthenticationFailed }
+		if c == 59 { return .UnknownProducerId }
+		if c == 60 { return .ReassignmentInProgress }
+		if c == 61 { return .DelegationTokenAuthDisabled }
+		if c == 62 { return .DelegationTokenNotFound }
+		if c == 63 { return .DelegationTokenOwnerMismatch }
+		if c == 64 { return .DelegationTokenRequestNotAllowed }
+		if c == 65 { return .DelegationTokenAuthorizationFailed }
+		if c == 66 { return .DelegationTokenExpired }
+		if c == 67 { return .InvalidPrincipalType }
+		if c == 68 { return .NonEmptyGroup }
+		if c == 69 { return .GroupIdNotFound }
+		if c == 70 { return .FetchSessionIdNotFound }
+		if c == 71 { return .InvalidFetchSessionEpoch }
+		if c == 72 { return .ListenerNotFound }
+		if c == 73 { return .TopicDeletionDisabled }
+		if c == 74 { return .FencedLeaderEpoch }
+		if c == 75 { return .UnknownLeaderEpoch }
+		if c == 76 { return .UnsupportedCompressionType }
+		if c == 77 { return .StaleBrokerEpoch }
+		if c == 78 { return .OffsetNotAvailable }
+		if c == 79 { return .MemberIdRequired }
+		if c == 80 { return .PreferredLeaderNotAvailable }
+		if c == 81 { return .GroupMaxSizeReached }
+		if c == 82 { return .FencedInstanceId }
+		.Unknown(code)
+	}
+
+	/// Returns the wire `INT16` numeric code for this error.
+
+	pub fun Code(self) -> I16 {
+		match self {
+			.UnknownServerError => -1 as I16
+			.None => 0 as I16
+			.OffsetOutOfRange => 1 as I16
+			.CorruptMessage => 2 as I16
+			.UnknownTopicOrPartition => 3 as I16
+			.InvalidFetchSize => 4 as I16
+			.LeaderNotAvailable => 5 as I16
+			.NotLeaderOrFollower => 6 as I16
+			.RequestTimedOut => 7 as I16
+			.BrokerNotAvailable => 8 as I16
+			.ReplicaNotAvailable => 9 as I16
+			.MessageTooLarge => 10 as I16
+			.StaleControllerEpoch => 11 as I16
+			.OffsetMetadataTooLarge => 12 as I16
+			.NetworkException => 13 as I16
+			.CoordinatorLoadInProgress => 14 as I16
+			.CoordinatorNotAvailable => 15 as I16
+			.NotCoordinator => 16 as I16
+			.InvalidTopicException => 17 as I16
+			.RecordListTooLarge => 18 as I16
+			.NotEnoughReplicas => 19 as I16
+			.NotEnoughReplicasAfterAppend => 20 as I16
+			.InvalidRequiredAcks => 21 as I16
+			.IllegalGeneration => 22 as I16
+			.InconsistentGroupProtocol => 23 as I16
+			.InvalidGroupId => 24 as I16
+			.UnknownMemberId => 25 as I16
+			.InvalidSessionTimeout => 26 as I16
+			.RebalanceInProgress => 27 as I16
+			.InvalidCommitOffsetSize => 28 as I16
+			.TopicAuthorizationFailed => 29 as I16
+			.GroupAuthorizationFailed => 30 as I16
+			.ClusterAuthorizationFailed => 31 as I16
+			.InvalidTimestamp => 32 as I16
+			.UnsupportedSaslMechanism => 33 as I16
+			.IllegalSaslState => 34 as I16
+			.UnsupportedVersion => 35 as I16
+			.TopicAlreadyExists => 36 as I16
+			.InvalidPartitions => 37 as I16
+			.InvalidReplicationFactor => 38 as I16
+			.InvalidReplicaAssignment => 39 as I16
+			.InvalidConfig => 40 as I16
+			.NotController => 41 as I16
+			.InvalidRequest => 42 as I16
+			.UnsupportedForMessageFormat => 43 as I16
+			.PolicyViolation => 44 as I16
+			.OutOfOrderSequenceNumber => 45 as I16
+			.DuplicateSequenceNumber => 46 as I16
+			.InvalidProducerEpoch => 47 as I16
+			.InvalidTxnState => 48 as I16
+			.InvalidProducerIdMapping => 49 as I16
+			.InvalidTransactionTimeout => 50 as I16
+			.ConcurrentTransactions => 51 as I16
+			.TransactionCoordinatorFenced => 52 as I16
+			.TransactionalIdAuthorizationFailed => 53 as I16
+			.SecurityDisabled => 54 as I16
+			.OperationNotAttempted => 55 as I16
+			.KafkaStorageError => 56 as I16
+			.LogDirNotFound => 57 as I16
+			.SaslAuthenticationFailed => 58 as I16
+			.UnknownProducerId => 59 as I16
+			.ReassignmentInProgress => 60 as I16
+			.DelegationTokenAuthDisabled => 61 as I16
+			.DelegationTokenNotFound => 62 as I16
+			.DelegationTokenOwnerMismatch => 63 as I16
+			.DelegationTokenRequestNotAllowed => 64 as I16
+			.DelegationTokenAuthorizationFailed => 65 as I16
+			.DelegationTokenExpired => 66 as I16
+			.InvalidPrincipalType => 67 as I16
+			.NonEmptyGroup => 68 as I16
+			.GroupIdNotFound => 69 as I16
+			.FetchSessionIdNotFound => 70 as I16
+			.InvalidFetchSessionEpoch => 71 as I16
+			.ListenerNotFound => 72 as I16
+			.TopicDeletionDisabled => 73 as I16
+			.FencedLeaderEpoch => 74 as I16
+			.UnknownLeaderEpoch => 75 as I16
+			.UnsupportedCompressionType => 76 as I16
+			.StaleBrokerEpoch => 77 as I16
+			.OffsetNotAvailable => 78 as I16
+			.MemberIdRequired => 79 as I16
+			.PreferredLeaderNotAvailable => 80 as I16
+			.GroupMaxSizeReached => 81 as I16
+			.FencedInstanceId => 82 as I16
+			.Unknown(c) => c
+		}
+	}
+
+	/// Returns `true` if this error code represents success (`None` / `0`).
+
+	pub fun IsOk(self) -> Bool {
+		self.Code() == 0 as I16
+	}
+
+	/// Returns `true` for standard retriable Kafka broker error codes.
+
+	pub fun IsRetriable(self) -> Bool {
+		match self {
+			.CorruptMessage => true
+			.UnknownTopicOrPartition => true
+			.LeaderNotAvailable => true
+			.NotLeaderOrFollower => true
+			.RequestTimedOut => true
+			.ReplicaNotAvailable => true
+			.NetworkException => true
+			.CoordinatorLoadInProgress => true
+			.CoordinatorNotAvailable => true
+			.NotCoordinator => true
+			.NotEnoughReplicas => true
+			.NotEnoughReplicasAfterAppend => true
+			.NotController => true
+			.KafkaStorageError => true
+			.FetchSessionIdNotFound => true
+			.InvalidFetchSessionEpoch => true
+			.OffsetNotAvailable => true
+			.PreferredLeaderNotAvailable => true
+			_ => false
+		}
+	}
+
+	/// Returns the canonical Kafka constant name for this error code.
+
+	pub fun Name(self) -> String {
+		match self {
+			.UnknownServerError => "UNKNOWN_SERVER_ERROR"
+			.None => "NONE"
+			.OffsetOutOfRange => "OFFSET_OUT_OF_RANGE"
+			.CorruptMessage => "CORRUPT_MESSAGE"
+			.UnknownTopicOrPartition => "UNKNOWN_TOPIC_OR_PARTITION"
+			.InvalidFetchSize => "INVALID_FETCH_SIZE"
+			.LeaderNotAvailable => "LEADER_NOT_AVAILABLE"
+			.NotLeaderOrFollower => "NOT_LEADER_OR_FOLLOWER"
+			.RequestTimedOut => "REQUEST_TIMED_OUT"
+			.BrokerNotAvailable => "BROKER_NOT_AVAILABLE"
+			.ReplicaNotAvailable => "REPLICA_NOT_AVAILABLE"
+			.MessageTooLarge => "MESSAGE_TOO_LARGE"
+			.StaleControllerEpoch => "STALE_CONTROLLER_EPOCH"
+			.OffsetMetadataTooLarge => "OFFSET_METADATA_TOO_LARGE"
+			.NetworkException => "NETWORK_EXCEPTION"
+			.CoordinatorLoadInProgress => "COORDINATOR_LOAD_IN_PROGRESS"
+			.CoordinatorNotAvailable => "COORDINATOR_NOT_AVAILABLE"
+			.NotCoordinator => "NOT_COORDINATOR"
+			.InvalidTopicException => "INVALID_TOPIC_EXCEPTION"
+			.RecordListTooLarge => "RECORD_LIST_TOO_LARGE"
+			.NotEnoughReplicas => "NOT_ENOUGH_REPLICAS"
+			.NotEnoughReplicasAfterAppend => "NOT_ENOUGH_REPLICAS_AFTER_APPEND"
+			.InvalidRequiredAcks => "INVALID_REQUIRED_ACKS"
+			.IllegalGeneration => "ILLEGAL_GENERATION"
+			.InconsistentGroupProtocol => "INCONSISTENT_GROUP_PROTOCOL"
+			.InvalidGroupId => "INVALID_GROUP_ID"
+			.UnknownMemberId => "UNKNOWN_MEMBER_ID"
+			.InvalidSessionTimeout => "INVALID_SESSION_TIMEOUT"
+			.RebalanceInProgress => "REBALANCE_IN_PROGRESS"
+			.InvalidCommitOffsetSize => "INVALID_COMMIT_OFFSET_SIZE"
+			.TopicAuthorizationFailed => "TOPIC_AUTHORIZATION_FAILED"
+			.GroupAuthorizationFailed => "GROUP_AUTHORIZATION_FAILED"
+			.ClusterAuthorizationFailed => "CLUSTER_AUTHORIZATION_FAILED"
+			.InvalidTimestamp => "INVALID_TIMESTAMP"
+			.UnsupportedSaslMechanism => "UNSUPPORTED_SASL_MECHANISM"
+			.IllegalSaslState => "ILLEGAL_SASL_STATE"
+			.UnsupportedVersion => "UNSUPPORTED_VERSION"
+			.TopicAlreadyExists => "TOPIC_ALREADY_EXISTS"
+			.InvalidPartitions => "INVALID_PARTITIONS"
+			.InvalidReplicationFactor => "INVALID_REPLICATION_FACTOR"
+			.InvalidReplicaAssignment => "INVALID_REPLICA_ASSIGNMENT"
+			.InvalidConfig => "INVALID_CONFIG"
+			.NotController => "NOT_CONTROLLER"
+			.InvalidRequest => "INVALID_REQUEST"
+			.UnsupportedForMessageFormat => "UNSUPPORTED_FOR_MESSAGE_FORMAT"
+			.PolicyViolation => "POLICY_VIOLATION"
+			.OutOfOrderSequenceNumber => "OUT_OF_ORDER_SEQUENCE_NUMBER"
+			.DuplicateSequenceNumber => "DUPLICATE_SEQUENCE_NUMBER"
+			.InvalidProducerEpoch => "INVALID_PRODUCER_EPOCH"
+			.InvalidTxnState => "INVALID_TXN_STATE"
+			.InvalidProducerIdMapping => "INVALID_PRODUCER_ID_MAPPING"
+			.InvalidTransactionTimeout => "INVALID_TRANSACTION_TIMEOUT"
+			.ConcurrentTransactions => "CONCURRENT_TRANSACTIONS"
+			.TransactionCoordinatorFenced => "TRANSACTION_COORDINATOR_FENCED"
+			.TransactionalIdAuthorizationFailed => "TRANSACTIONAL_ID_AUTHORIZATION_FAILED"
+			.SecurityDisabled => "SECURITY_DISABLED"
+			.OperationNotAttempted => "OPERATION_NOT_ATTEMPTED"
+			.KafkaStorageError => "KAFKA_STORAGE_ERROR"
+			.LogDirNotFound => "LOG_DIR_NOT_FOUND"
+			.SaslAuthenticationFailed => "SASL_AUTHENTICATION_FAILED"
+			.UnknownProducerId => "UNKNOWN_PRODUCER_ID"
+			.ReassignmentInProgress => "REASSIGNMENT_IN_PROGRESS"
+			.DelegationTokenAuthDisabled => "DELEGATION_TOKEN_AUTH_DISABLED"
+			.DelegationTokenNotFound => "DELEGATION_TOKEN_NOT_FOUND"
+			.DelegationTokenOwnerMismatch => "DELEGATION_TOKEN_OWNER_MISMATCH"
+			.DelegationTokenRequestNotAllowed => "DELEGATION_TOKEN_REQUEST_NOT_ALLOWED"
+			.DelegationTokenAuthorizationFailed => "DELEGATION_TOKEN_AUTHORIZATION_FAILED"
+			.DelegationTokenExpired => "DELEGATION_TOKEN_EXPIRED"
+			.InvalidPrincipalType => "INVALID_PRINCIPAL_TYPE"
+			.NonEmptyGroup => "NON_EMPTY_GROUP"
+			.GroupIdNotFound => "GROUP_ID_NOT_FOUND"
+			.FetchSessionIdNotFound => "FETCH_SESSION_ID_NOT_FOUND"
+			.InvalidFetchSessionEpoch => "INVALID_FETCH_SESSION_EPOCH"
+			.ListenerNotFound => "LISTENER_NOT_FOUND"
+			.TopicDeletionDisabled => "TOPIC_DELETION_DISABLED"
+			.FencedLeaderEpoch => "FENCED_LEADER_EPOCH"
+			.UnknownLeaderEpoch => "UNKNOWN_LEADER_EPOCH"
+			.UnsupportedCompressionType => "UNSUPPORTED_COMPRESSION_TYPE"
+			.StaleBrokerEpoch => "STALE_BROKER_EPOCH"
+			.OffsetNotAvailable => "OFFSET_NOT_AVAILABLE"
+			.MemberIdRequired => "MEMBER_ID_REQUIRED"
+			.PreferredLeaderNotAvailable => "PREFERRED_LEADER_NOT_AVAILABLE"
+			.GroupMaxSizeReached => "GROUP_MAX_SIZE_REACHED"
+			.FencedInstanceId => "FENCED_INSTANCE_ID"
+			.Unknown(c) => "UNKNOWN_ERROR(" + I64ToString(c as I64) + ")"
+		}
+	}
+}
+
+def KafkaErrorCode: Eq {
+	pub fun Eq(self, other: KafkaErrorCode) -> Bool {
+		self.Code() == other.Code()
+	}
+}
+
+/// Structured Kafka client or broker protocol error.
+pub struct KafkaError {
+	pub code: KafkaErrorCode
+	pub message: String
+	pub isProtocolError: Bool
+}
+
+def KafkaError {
+	/// Constructs a client/transport/codec error (`isProtocolError = false`).
+	pub fun Client(message: String) -> KafkaError {
+		KafkaError{ code: .None; message: message; isProtocolError: false }
+	}
+
+	/// Constructs a broker protocol error with a canonical `KafkaErrorCode`.
+
+	pub fun Protocol(code: KafkaErrorCode, message: String) -> KafkaError {
+		let msg = if message == "" { "kafka: broker error " + code.Name() + " (" + I64ToString(code.Code() as I64) + ")" } else { message }
+		KafkaError{ code: code; message: msg; isProtocolError: true }
+	}
+
+	/// Constructs a broker protocol error from a raw `INT16` wire code and context label.
+
+	pub fun FromWireCode(rawCode: I16, context: String) -> KafkaError {
+		let ec = KafkaErrorCode.FromCode(rawCode)
+		let msg = context + ": " + ec.Name() + " (" + I64ToString(rawCode as I64) + ")"
+		KafkaError{ code: ec; message: msg; isProtocolError: true }
+	}
+
+	/// Formats this error as a human-readable string.
+
+	pub fun ToString(self) -> String {
+		if self.isProtocolError {
+			return "[" + self.code.Name() + "(" + I64ToString(self.code.Code() as I64) + ")] " + self.message
+		}
+		self.message
+	}
+}

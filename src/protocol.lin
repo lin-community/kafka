@@ -1,0 +1,1508 @@
+//! Apache Kafka binary wire protocol request/response structs and codecs:
+//! - `ApiVersions` (v0–v3)
+//! - `Metadata` (v1, v4, v9)
+//! - `CreateTopics` (v0, v3) & `DeleteTopics` (v0, v3)
+//! - `Produce` (v3–v7) with RecordBatch v2
+//! - `Fetch` (v4–v11) with RecordBatch v2 decoding
+//! - `ListOffsets` (v1–v5)
+//! - `FindCoordinator` (v0–v2), `OffsetCommit` (v2–v7), `OffsetFetch` (v1–v5)
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+// --- Kafka Protocol API Keys ---
+
+pub const API_PRODUCE: I16 = 0 as I16
+pub const API_FETCH: I16 = 1 as I16
+pub const API_LIST_OFFSETS: I16 = 2 as I16
+pub const API_METADATA: I16 = 3 as I16
+pub const API_OFFSET_COMMIT: I16 = 8 as I16
+pub const API_OFFSET_FETCH: I16 = 9 as I16
+pub const API_FIND_COORDINATOR: I16 = 10 as I16
+pub const API_API_VERSIONS: I16 = 18 as I16
+pub const API_CREATE_TOPICS: I16 = 19 as I16
+pub const API_DELETE_TOPICS: I16 = 20 as I16
+
+// --- Protocol Constants ---
+
+/// Special `ListOffsets` timestamp requesting the earliest available offset.
+pub const OFFSET_EARLIEST: I64 = -2
+
+/// Special `ListOffsets` timestamp requesting the latest (log-end) offset.
+pub const OFFSET_LATEST: I64 = -1
+
+/// Required acks values for `Produce`.
+pub const ACKS_NONE: I16 = 0 as I16
+pub const ACKS_LEADER: I16 = 1 as I16
+pub const ACKS_ALL: I16 = -1 as I16
+
+/// Isolation levels for `Fetch` and `ListOffsets`.
+pub const ISOLATION_READ_UNCOMMITTED: I8 = 0 as I8
+pub const ISOLATION_READ_COMMITTED: I8 = 1 as I8
+
+/// Coordinator types for `FindCoordinator`.
+pub const COORDINATOR_TYPE_GROUP: I8 = 0 as I8
+pub const COORDINATOR_TYPE_TRANSACTION: I8 = 1 as I8
+
+/// Returns the Kafka `RequestHeader` version (`1` or `2`) for the given API key & version.
+pub fun RequestHeaderVersion(apiKey: I16, apiVersion: I16) -> I16 {
+	if apiKey == API_API_VERSIONS && apiVersion >= 3 as I16 { return 2 as I16 }
+	if apiKey == API_METADATA && apiVersion >= 9 as I16 { return 2 as I16 }
+	if apiKey == API_CREATE_TOPICS && apiVersion >= 5 as I16 { return 2 as I16 }
+	if apiKey == API_DELETE_TOPICS && apiVersion >= 4 as I16 { return 2 as I16 }
+	if apiKey == API_PRODUCE && apiVersion >= 9 as I16 { return 2 as I16 }
+	if apiKey == API_FETCH && apiVersion >= 12 as I16 { return 2 as I16 }
+	if apiKey == API_LIST_OFFSETS && apiVersion >= 6 as I16 { return 2 as I16 }
+	if apiKey == API_FIND_COORDINATOR && apiVersion >= 3 as I16 { return 2 as I16 }
+	if apiKey == API_OFFSET_COMMIT && apiVersion >= 8 as I16 { return 2 as I16 }
+	if apiKey == API_OFFSET_FETCH && apiVersion >= 6 as I16 { return 2 as I16 }
+	1 as I16
+}
+
+/// Returns the Kafka `ResponseHeader` version (`0` or `1`) for the given API key & version.
+///
+/// Per KIP-511, `ApiVersions` ALWAYS uses `ResponseHeader` v0 even for flexible v3+.
+pub fun ResponseHeaderVersion(apiKey: I16, apiVersion: I16) -> I16 {
+	if apiKey == API_API_VERSIONS { return 0 as I16 }
+	if apiKey == API_METADATA && apiVersion >= 9 as I16 { return 1 as I16 }
+	if apiKey == API_CREATE_TOPICS && apiVersion >= 5 as I16 { return 1 as I16 }
+	if apiKey == API_DELETE_TOPICS && apiVersion >= 4 as I16 { return 1 as I16 }
+	if apiKey == API_PRODUCE && apiVersion >= 9 as I16 { return 1 as I16 }
+	if apiKey == API_FETCH && apiVersion >= 12 as I16 { return 1 as I16 }
+	if apiKey == API_LIST_OFFSETS && apiVersion >= 6 as I16 { return 1 as I16 }
+	if apiKey == API_FIND_COORDINATOR && apiVersion >= 3 as I16 { return 1 as I16 }
+	if apiKey == API_OFFSET_COMMIT && apiVersion >= 8 as I16 { return 1 as I16 }
+	if apiKey == API_OFFSET_FETCH && apiVersion >= 6 as I16 { return 1 as I16 }
+	0 as I16
+}
+
+// ============================================================================
+// 1. ApiVersions (API Key 18, v0–v3)
+// ============================================================================
+
+/// Request payload for `ApiVersions` (v0–v3).
+pub struct ApiVersionsRequest {
+	pub clientSoftwareName: String
+	pub clientSoftwareVersion: String
+}
+
+def ApiVersionsRequest {
+	/// Creates a default `ApiVersionsRequest` identifying this client as `lin-kafka/0.1.0`.
+	pub fun Default() -> ApiVersionsRequest {
+		ApiVersionsRequest{ clientSoftwareName: "lin-kafka"; clientSoftwareVersion: "0.1.0" }
+	}
+}
+
+/// Single API key version range reported by a Kafka broker.
+pub struct ApiVersionRange {
+	pub apiKey: I16
+	pub minVersion: I16
+	pub maxVersion: I16
+}
+
+/// Decoded `ApiVersions` response (v0–v3).
+pub struct ApiVersionsResponse {
+	pub correlationId: I32
+	pub errorCode: KafkaErrorCode
+	pub apiKeys: List[ApiVersionRange]
+	pub throttleTimeMs: I32
+}
+
+def ApiVersionsResponse {
+	/// Looks up the broker's supported version range for `apiKey`, if advertised.
+	pub fun FindApi(self, apiKey: I16) -> ?ApiVersionRange {
+		var i: I64 = 0
+		for i < self.apiKeys.Len() {
+			if self.apiKeys[i].apiKey == apiKey { return .Some(self.apiKeys[i]) }
+			i += 1
+		}
+		.None
+	}
+
+	/// Chooses the highest mutually supported API version within `[clientMin, clientMax]`.
+
+	pub fun Negotiate(self, apiKey: I16, clientMin: I16, clientMax: I16) -> ?I16 {
+		match self.FindApi(apiKey) {
+			.Some(r) => {
+				let lo = if r.minVersion > clientMin { r.minVersion } else { clientMin }
+				let hi = if r.maxVersion < clientMax { r.maxVersion } else { clientMax }
+				if lo <= hi {
+					.Some(hi)
+				} else {
+					.None
+				}
+			}
+			.None => .None
+		}
+	}
+}
+
+/// Encodes a framed `ApiVersions` request (v0–v3).
+pub fun EncodeApiVersionsRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: ApiVersionsRequest) -> List[U8] ! String {
+	if apiVersion < 0 as I16 || apiVersion > 3 as I16 {
+		return .Err("kafka: unsupported ApiVersions request version " + I64ToString(apiVersion as I64))
+	}
+	var w = WireWriter.New()
+	let hdr = RequestHeader.New(API_API_VERSIONS, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, RequestHeaderVersion(API_API_VERSIONS, apiVersion))
+	if apiVersion >= 3 as I16 {
+		w.WriteCompactString(req.clientSoftwareName)
+		w.WriteCompactString(req.clientSoftwareVersion)
+		w.WriteEmptyTaggedFields()
+	}
+	.Ok(FrameKafkaPacket(w.Bytes()))
+}
+
+/// Decodes an `ApiVersions` response body (including ResponseHeader v0) from unframed payload bytes.
+pub fun DecodeApiVersionsResponse(apiVersion: I16, payload: List[U8]) -> ApiVersionsResponse ! String {
+	if apiVersion < 0 as I16 || apiVersion > 3 as I16 {
+		return .Err("kafka: unsupported ApiVersions response version " + I64ToString(apiVersion as I64))
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+	let rawErr = try r.ReadI16()
+	let errCode = KafkaErrorCode.FromCode(rawErr)
+
+	let keys: List[ApiVersionRange] = []
+	var throttleMs: I32 = 0 as I32
+
+	// KIP-511: if a broker rejects v3 with UNSUPPORTED_VERSION (35), it responds in v0 format.
+	let flexible = apiVersion >= 3 as I16 && rawErr != 35 as I16
+	if flexible {
+		let count = try r.ReadCompactArrayLen()
+		var i: I64 = 0
+		for i < count {
+			let ak = try r.ReadI16()
+			let minV = try r.ReadI16()
+			let maxV = try r.ReadI16()
+			_ = try r.ReadTaggedFields()
+			keys.Push(ApiVersionRange{ apiKey: ak; minVersion: minV; maxVersion: maxV })
+			i += 1
+		}
+		throttleMs = try r.ReadI32()
+		_ = try r.ReadTaggedFields()
+	} else {
+		let count = try r.ReadArrayLen()
+		var i: I64 = 0
+		for i < count {
+			let ak = try r.ReadI16()
+			let minV = try r.ReadI16()
+			let maxV = try r.ReadI16()
+			keys.Push(ApiVersionRange{ apiKey: ak; minVersion: minV; maxVersion: maxV })
+			i += 1
+		}
+		if apiVersion >= 1 as I16 && rawErr != 35 as I16 && r.Remaining() >= 4 {
+			throttleMs = try r.ReadI32()
+		}
+	}
+
+	.Ok(ApiVersionsResponse{
+		correlationId: hdr.correlationId
+		errorCode: errCode
+		apiKeys: keys
+		throttleTimeMs: throttleMs
+	})
+}
+
+// ============================================================================
+// 2. Metadata (API Key 3, v1 / v4 / v9)
+// ============================================================================
+
+/// Request payload for `Metadata` (v1, v4, or v9).
+pub struct MetadataRequest {
+	/// `.None` requests metadata for all topics; `.Some([])` requests cluster brokers only.
+	pub topics: ?List[String]
+	pub allowAutoTopicCreation: Bool
+	pub includeClusterAuthorizedOperations: Bool
+	pub includeTopicAuthorizedOperations: Bool
+}
+
+def MetadataRequest {
+	/// Creates a `MetadataRequest` for the specified `topics` (`.None` for all topics).
+	pub fun New(topics: ?List[String], allowAutoTopicCreation: Bool) -> MetadataRequest {
+		MetadataRequest{
+			topics: topics
+			allowAutoTopicCreation: allowAutoTopicCreation
+			includeClusterAuthorizedOperations: false
+			includeTopicAuthorizedOperations: false
+		}
+	}
+}
+
+/// Broker node descriptor in a `MetadataResponse`.
+pub struct BrokerMetadata {
+	pub nodeId: I32
+	pub host: String
+	pub port: I32
+	pub rack: ?String
+}
+
+/// Partition leadership and replica state in a `MetadataResponse`.
+pub struct PartitionMetadata {
+	pub errorCode: KafkaErrorCode
+	pub partitionIndex: I32
+	pub leaderId: I32
+	pub leaderEpoch: I32
+	pub replicaNodes: List[I32]
+	pub isrNodes: List[I32]
+	pub offlineReplicas: List[I32]
+}
+
+/// Topic descriptor in a `MetadataResponse`.
+pub struct TopicMetadata {
+	pub errorCode: KafkaErrorCode
+	pub name: String
+	pub isInternal: Bool
+	pub partitions: List[PartitionMetadata]
+	pub topicAuthorizedOperations: I32
+}
+
+/// Decoded `Metadata` response (v1, v4, or v9).
+pub struct MetadataResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub brokers: List[BrokerMetadata]
+	pub clusterId: ?String
+	pub controllerId: I32
+	pub topics: List[TopicMetadata]
+	pub clusterAuthorizedOperations: I32
+}
+
+def MetadataResponse {
+	/// Looks up topic metadata by name.
+	pub fun FindTopic(self, name: String) -> ?TopicMetadata {
+		var i: I64 = 0
+		for i < self.topics.Len() {
+			if self.topics[i].name == name { return .Some(self.topics[i]) }
+			i += 1
+		}
+		.None
+	}
+
+	/// Looks up broker metadata by `nodeId`.
+
+	pub fun FindBroker(self, nodeId: I32) -> ?BrokerMetadata {
+		var i: I64 = 0
+		for i < self.brokers.Len() {
+			if self.brokers[i].nodeId == nodeId { return .Some(self.brokers[i]) }
+			i += 1
+		}
+		.None
+	}
+}
+
+/// Encodes a framed `Metadata` request (v1, v4, or v9).
+pub fun EncodeMetadataRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: MetadataRequest) -> List[U8] ! String {
+	if apiVersion != 1 as I16 && apiVersion != 4 as I16 && apiVersion != 9 as I16 {
+		return .Err("kafka: unsupported Metadata version " + I64ToString(apiVersion as I64) + " (supported: 1, 4, 9)")
+	}
+	var w = WireWriter.New()
+	let hdr = RequestHeader.New(API_METADATA, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, RequestHeaderVersion(API_METADATA, apiVersion))
+
+	if apiVersion == 9 as I16 {
+		match req.topics {
+			.None => w.WriteCompactArrayLen(-1)
+			.Some(ts) => {
+				w.WriteCompactArrayLen(ts.Len())
+				var i: I64 = 0
+				for i < ts.Len() {
+					w.WriteCompactString(ts[i])
+					w.WriteEmptyTaggedFields()
+					i += 1
+				}
+			}
+		}
+		w.WriteBool(req.allowAutoTopicCreation)
+		w.WriteBool(req.includeClusterAuthorizedOperations)
+		w.WriteBool(req.includeTopicAuthorizedOperations)
+		w.WriteEmptyTaggedFields()
+	} else {
+		match req.topics {
+			.None => w.WriteArrayLen(-1)
+			.Some(ts) => {
+				w.WriteArrayLen(ts.Len())
+				var i: I64 = 0
+				for i < ts.Len() {
+					w.WriteString(ts[i])
+					i += 1
+				}
+			}
+		}
+		if apiVersion >= 4 as I16 {
+			w.WriteBool(req.allowAutoTopicCreation)
+		}
+	}
+	.Ok(FrameKafkaPacket(w.Bytes()))
+}
+
+fun ReadI32List(var r: WireReader, flexible: Bool) -> List[I32] ! String {
+	let count = if flexible { try r.ReadCompactArrayLen() } else { try r.ReadArrayLen() }
+	let out: List[I32] = []
+	var i: I64 = 0
+	for i < count {
+		out.Push(try r.ReadI32())
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Decodes a `Metadata` response (v1, v4, or v9) from unframed payload bytes.
+pub fun DecodeMetadataResponse(apiVersion: I16, payload: List[U8]) -> MetadataResponse ! String {
+	if apiVersion != 1 as I16 && apiVersion != 4 as I16 && apiVersion != 9 as I16 {
+		return .Err("kafka: unsupported Metadata version " + I64ToString(apiVersion as I64) + " (supported: 1, 4, 9)")
+	}
+	let flexible = apiVersion >= 9 as I16
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, ResponseHeaderVersion(API_METADATA, apiVersion))
+
+	var throttleMs: I32 = 0 as I32
+	if apiVersion >= 3 as I16 {
+		throttleMs = try r.ReadI32()
+	}
+
+	let brokerCount = if flexible { try r.ReadCompactArrayLen() } else { try r.ReadArrayLen() }
+	let brokers: List[BrokerMetadata] = []
+	var bi: I64 = 0
+	for bi < brokerCount {
+		let nodeId = try r.ReadI32()
+		let host = if flexible { try r.ReadCompactString() } else { try r.ReadString() }
+		let port = try r.ReadI32()
+		let rack = if flexible { try r.ReadCompactNullableString() } else { try r.ReadNullableString() }
+		if flexible {
+			_ = try r.ReadTaggedFields()
+		}
+		brokers.Push(BrokerMetadata{
+			nodeId: nodeId
+			host: host
+			port: port
+			rack: rack
+		})
+		bi += 1
+	}
+
+	var clusterId: ?String = .None
+	if apiVersion >= 2 as I16 {
+		clusterId = if flexible { try r.ReadCompactNullableString() } else { try r.ReadNullableString() }
+	}
+	let controllerId = try r.ReadI32()
+
+	let topicCount = if flexible { try r.ReadCompactArrayLen() } else { try r.ReadArrayLen() }
+	let topics: List[TopicMetadata] = []
+	var ti: I64 = 0
+	for ti < topicCount {
+		let errCode = KafkaErrorCode.FromCode(try r.ReadI16())
+		let name = if flexible { try r.ReadCompactString() } else { try r.ReadString() }
+		let isInternal = try r.ReadBool()
+
+		let partCount = if flexible { try r.ReadCompactArrayLen() } else { try r.ReadArrayLen() }
+		let parts: List[PartitionMetadata] = []
+		var pi: I64 = 0
+		for pi < partCount {
+			let pErr = KafkaErrorCode.FromCode(try r.ReadI16())
+			let pIdx = try r.ReadI32()
+			let leaderId = try r.ReadI32()
+			var leaderEpoch: I32 = -1 as I32
+			if apiVersion >= 7 as I16 {
+				leaderEpoch = try r.ReadI32()
+			}
+			let replicas = try ReadI32List(var r, flexible)
+			let isr = try ReadI32List(var r, flexible)
+			var offline: List[I32] = []
+			if apiVersion >= 5 as I16 {
+				offline = try ReadI32List(var r, flexible)
+			}
+			if flexible {
+				_ = try r.ReadTaggedFields()
+			}
+			parts.Push(PartitionMetadata{
+				errorCode: pErr
+				partitionIndex: pIdx
+				leaderId: leaderId
+				leaderEpoch: leaderEpoch
+				replicaNodes: replicas
+				isrNodes: isr
+				offlineReplicas: offline
+			})
+			pi += 1
+		}
+
+		var topicAuthOps: I32 = -2147483648 as I32
+		if apiVersion >= 8 as I16 {
+			topicAuthOps = try r.ReadI32()
+		}
+		if flexible {
+			_ = try r.ReadTaggedFields()
+		}
+		topics.Push(TopicMetadata{
+			errorCode: errCode
+			name: name
+			isInternal: isInternal
+			partitions: parts
+			topicAuthorizedOperations: topicAuthOps
+		})
+		ti += 1
+	}
+
+	var clusterAuthOps: I32 = -2147483648 as I32
+	if apiVersion >= 8 as I16 {
+		clusterAuthOps = try r.ReadI32()
+	}
+	if flexible {
+		_ = try r.ReadTaggedFields()
+	}
+
+	.Ok(MetadataResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		brokers: brokers
+		clusterId: clusterId
+		controllerId: controllerId
+		topics: topics
+		clusterAuthorizedOperations: clusterAuthOps
+	})
+}
+
+// ============================================================================
+// 3. CreateTopics (API Key 19, v0 / v3) & DeleteTopics (API Key 20, v0 / v3)
+// ============================================================================
+
+/// Manual partition-to-broker assignment entry for `CreateTopics`.
+pub struct CreatableReplicaAssignment {
+	pub partitionIndex: I32
+	pub brokerIds: List[I32]
+}
+
+/// Topic-level configuration key/value entry for `CreateTopics`.
+pub struct CreatableTopicConfig {
+	pub name: String
+	pub value: ?String
+}
+
+/// Single topic specification in a `CreateTopicsRequest`.
+pub struct CreatableTopic {
+	pub name: String
+	pub numPartitions: I32
+	pub replicationFactor: I16
+	pub assignments: List[CreatableReplicaAssignment]
+	pub configs: List[CreatableTopicConfig]
+}
+
+def CreatableTopic {
+	/// Creates a topic specification with automatic broker assignment and default configs.
+	pub fun New(name: String, numPartitions: I32, replicationFactor: I16) -> CreatableTopic {
+		let assigns: List[CreatableReplicaAssignment] = []
+		let cfgs: List[CreatableTopicConfig] = []
+		CreatableTopic{
+			name: name
+			numPartitions: numPartitions
+			replicationFactor: replicationFactor
+			assignments: assigns
+			configs: cfgs
+		}
+	}
+}
+
+/// Request payload for `CreateTopics` (v0 or v3).
+pub struct CreateTopicsRequest {
+	pub topics: List[CreatableTopic]
+	pub timeoutMs: I32
+	pub validateOnly: Bool
+}
+
+/// Per-topic creation result in `CreateTopicsResponse`.
+pub struct CreateTopicResult {
+	pub name: String
+	pub errorCode: KafkaErrorCode
+	pub errorMessage: ?String
+}
+
+/// Decoded `CreateTopics` response (v0 or v3).
+pub struct CreateTopicsResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub topics: List[CreateTopicResult]
+}
+
+/// Encodes a framed `CreateTopics` request (v0 or v3).
+pub fun EncodeCreateTopicsRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: CreateTopicsRequest) -> List[U8] ! String {
+	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
+		return .Err("kafka: unsupported CreateTopics version " + I64ToString(apiVersion as I64) + " (supported: 0, 3)")
+	}
+	var w = WireWriter.New()
+	let hdr = RequestHeader.New(API_CREATE_TOPICS, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+
+	w.WriteArrayLen(req.topics.Len())
+	var ti: I64 = 0
+	for ti < req.topics.Len() {
+		let t = req.topics[ti]
+		w.WriteString(t.name)
+		w.WriteI32(t.numPartitions)
+		w.WriteI16(t.replicationFactor)
+
+		w.WriteArrayLen(t.assignments.Len())
+		var ai: I64 = 0
+		for ai < t.assignments.Len() {
+			let a = t.assignments[ai]
+			w.WriteI32(a.partitionIndex)
+			w.WriteArrayLen(a.brokerIds.Len())
+			var bi: I64 = 0
+			for bi < a.brokerIds.Len() {
+				w.WriteI32(a.brokerIds[bi])
+				bi += 1
+			}
+			ai += 1
+		}
+
+		w.WriteArrayLen(t.configs.Len())
+		var ci: I64 = 0
+		for ci < t.configs.Len() {
+			let c = t.configs[ci]
+			w.WriteString(c.name)
+			w.WriteNullableString(c.value)
+			ci += 1
+		}
+		ti += 1
+	}
+
+	w.WriteI32(req.timeoutMs)
+	if apiVersion >= 1 as I16 {
+		w.WriteBool(req.validateOnly)
+	}
+	.Ok(FrameKafkaPacket(w.Bytes()))
+}
+
+/// Decodes a `CreateTopics` response (v0 or v3) from unframed payload bytes.
+pub fun DecodeCreateTopicsResponse(apiVersion: I16, payload: List[U8]) -> CreateTopicsResponse ! String {
+	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
+		return .Err("kafka: unsupported CreateTopics version " + I64ToString(apiVersion as I64) + " (supported: 0, 3)")
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+
+	var throttleMs: I32 = 0 as I32
+	if apiVersion >= 2 as I16 {
+		throttleMs = try r.ReadI32()
+	}
+
+	let count = try r.ReadArrayLen()
+	let topics: List[CreateTopicResult] = []
+	var i: I64 = 0
+	for i < count {
+		let name = try r.ReadString()
+		let ec = KafkaErrorCode.FromCode(try r.ReadI16())
+		var errMsg: ?String = .None
+		if apiVersion >= 1 as I16 {
+			errMsg = try r.ReadNullableString()
+		}
+		topics.Push(CreateTopicResult{ name: name; errorCode: ec; errorMessage: errMsg })
+		i += 1
+	}
+
+	.Ok(CreateTopicsResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		topics: topics
+	})
+}
+
+/// Request payload for `DeleteTopics` (v0 or v3).
+pub struct DeleteTopicsRequest {
+	pub topicNames: List[String]
+	pub timeoutMs: I32
+}
+
+/// Per-topic deletion result in `DeleteTopicsResponse`.
+pub struct DeleteTopicResult {
+	pub name: String
+	pub errorCode: KafkaErrorCode
+}
+
+/// Decoded `DeleteTopics` response (v0 or v3).
+pub struct DeleteTopicsResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub responses: List[DeleteTopicResult]
+}
+
+/// Encodes a framed `DeleteTopics` request (v0 or v3).
+pub fun EncodeDeleteTopicsRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: DeleteTopicsRequest) -> List[U8] ! String {
+	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
+		return .Err("kafka: unsupported DeleteTopics version " + I64ToString(apiVersion as I64) + " (supported: 0, 3)")
+	}
+	var w = WireWriter.New()
+	let hdr = RequestHeader.New(API_DELETE_TOPICS, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+
+	w.WriteArrayLen(req.topicNames.Len())
+	var i: I64 = 0
+	for i < req.topicNames.Len() {
+		w.WriteString(req.topicNames[i])
+		i += 1
+	}
+	w.WriteI32(req.timeoutMs)
+	.Ok(FrameKafkaPacket(w.Bytes()))
+}
+
+/// Decodes a `DeleteTopics` response (v0 or v3) from unframed payload bytes.
+pub fun DecodeDeleteTopicsResponse(apiVersion: I16, payload: List[U8]) -> DeleteTopicsResponse ! String {
+	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
+		return .Err("kafka: unsupported DeleteTopics version " + I64ToString(apiVersion as I64) + " (supported: 0, 3)")
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+
+	var throttleMs: I32 = 0 as I32
+	if apiVersion >= 1 as I16 {
+		throttleMs = try r.ReadI32()
+	}
+
+	let count = try r.ReadArrayLen()
+	let responses: List[DeleteTopicResult] = []
+	var i: I64 = 0
+	for i < count {
+		let name = try r.ReadString()
+		let ec = KafkaErrorCode.FromCode(try r.ReadI16())
+		responses.Push(DeleteTopicResult{ name: name; errorCode: ec })
+		i += 1
+	}
+
+	.Ok(DeleteTopicsResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		responses: responses
+	})
+}
+
+// ============================================================================
+// 4. Produce (API Key 0, v3–v7)
+// ============================================================================
+
+/// Single partition record-batch payload in a `ProduceRequest`.
+pub struct ProducePartitionData {
+	pub index: I32
+	pub records: List[U8]
+}
+
+/// Per-topic partition batches in a `ProduceRequest`.
+pub struct ProduceTopicData {
+	pub name: String
+	pub partitions: List[ProducePartitionData]
+}
+
+/// Request payload for `Produce` (v3–v7).
+pub struct ProduceRequest {
+	pub transactionalId: ?String
+	pub acks: I16
+	pub timeoutMs: I32
+	pub topicData: List[ProduceTopicData]
+}
+
+/// Per-partition result in a `ProduceResponse`.
+pub struct ProducePartitionResult {
+	pub index: I32
+	pub errorCode: KafkaErrorCode
+	pub baseOffset: I64
+	pub logAppendTimeMs: I64
+	pub logStartOffset: I64
+}
+
+/// Per-topic results in a `ProduceResponse`.
+pub struct ProduceTopicResult {
+	pub name: String
+	pub partitions: List[ProducePartitionResult]
+}
+
+/// Decoded `Produce` response (v3–v7).
+pub struct ProduceResponse {
+	pub correlationId: I32
+	pub responses: List[ProduceTopicResult]
+	pub throttleTimeMs: I32
+}
+
+/// Encodes a framed `Produce` request (v3–v7).
+pub fun EncodeProduceRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: ProduceRequest) -> List[U8] ! String {
+	if apiVersion < 3 as I16 || apiVersion > 7 as I16 {
+		return .Err("kafka: unsupported Produce version " + I64ToString(apiVersion as I64) + " (supported: 3..7)")
+	}
+	var w = WireWriter.New()
+	let hdr = RequestHeader.New(API_PRODUCE, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+
+	w.WriteNullableString(req.transactionalId)
+	w.WriteI16(req.acks)
+	w.WriteI32(req.timeoutMs)
+
+	w.WriteArrayLen(req.topicData.Len())
+	var ti: I64 = 0
+	for ti < req.topicData.Len() {
+		let td = req.topicData[ti]
+		w.WriteString(td.name)
+		w.WriteArrayLen(td.partitions.Len())
+		var pi: I64 = 0
+		for pi < td.partitions.Len() {
+			let pd = td.partitions[pi]
+			w.WriteI32(pd.index)
+			w.WriteBytes(pd.records)
+			pi += 1
+		}
+		ti += 1
+	}
+	.Ok(FrameKafkaPacket(w.Bytes()))
+}
+
+/// Decodes a `Produce` response (v3–v7) from unframed payload bytes.
+pub fun DecodeProduceResponse(apiVersion: I16, payload: List[U8]) -> ProduceResponse ! String {
+	if apiVersion < 3 as I16 || apiVersion > 7 as I16 {
+		return .Err("kafka: unsupported Produce version " + I64ToString(apiVersion as I64) + " (supported: 3..7)")
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+
+	let topicCount = try r.ReadArrayLen()
+	let responses: List[ProduceTopicResult] = []
+	var ti: I64 = 0
+	for ti < topicCount {
+		let name = try r.ReadString()
+		let partCount = try r.ReadArrayLen()
+		let parts: List[ProducePartitionResult] = []
+		var pi: I64 = 0
+		for pi < partCount {
+			let idx = try r.ReadI32()
+			let ec = KafkaErrorCode.FromCode(try r.ReadI16())
+			let baseOffset = try r.ReadI64()
+			let logAppendTimeMs = try r.ReadI64()
+			var logStartOffset: I64 = -1
+			if apiVersion >= 5 as I16 {
+				logStartOffset = try r.ReadI64()
+			}
+			parts.Push(ProducePartitionResult{
+				index: idx
+				errorCode: ec
+				baseOffset: baseOffset
+				logAppendTimeMs: logAppendTimeMs
+				logStartOffset: logStartOffset
+			})
+			pi += 1
+		}
+		responses.Push(ProduceTopicResult{ name: name; partitions: parts })
+		ti += 1
+	}
+
+	let throttleMs = try r.ReadI32()
+	.Ok(ProduceResponse{
+		correlationId: hdr.correlationId
+		responses: responses
+		throttleTimeMs: throttleMs
+	})
+}
+
+// ============================================================================
+// 5. Fetch (API Key 1, v4–v11)
+// ============================================================================
+
+/// Partition fetch descriptor in a `FetchRequest`.
+pub struct FetchPartitionRequest {
+	pub partition: I32
+	pub currentLeaderEpoch: I32
+	pub fetchOffset: I64
+	pub logStartOffset: I64
+	pub partitionMaxBytes: I32
+}
+
+def FetchPartitionRequest {
+	/// Constructs a `FetchPartitionRequest` for `partition` starting at `fetchOffset`.
+	pub fun New(partition: I32, fetchOffset: I64, partitionMaxBytes: I32) -> FetchPartitionRequest {
+		FetchPartitionRequest{
+			partition: partition
+			currentLeaderEpoch: -1 as I32
+			fetchOffset: fetchOffset
+			logStartOffset: -1
+			partitionMaxBytes: partitionMaxBytes
+		}
+	}
+}
+
+/// Per-topic partitions in a `FetchRequest`.
+pub struct FetchTopicRequest {
+	pub topic: String
+	pub partitions: List[FetchPartitionRequest]
+}
+
+/// Request payload for `Fetch` (v4–v11).
+pub struct FetchRequest {
+	pub replicaId: I32
+	pub maxWaitMs: I32
+	pub minBytes: I32
+	pub maxBytes: I32
+	pub isolationLevel: I8
+	pub sessionId: I32
+	pub sessionEpoch: I32
+	pub topics: List[FetchTopicRequest]
+	pub rackId: String
+}
+
+def FetchRequest {
+	/// Builds a standard consumer `FetchRequest` for a single topic-partition.
+	pub fun Single(topic: String, partition: I32, fetchOffset: I64, maxWaitMs: I32, minBytes: I32, maxBytes: I32) -> FetchRequest {
+		let pReq = FetchPartitionRequest.New(partition, fetchOffset, maxBytes)
+		FetchRequest{
+			replicaId: -1 as I32
+			maxWaitMs: maxWaitMs
+			minBytes: minBytes
+			maxBytes: maxBytes
+			isolationLevel: ISOLATION_READ_UNCOMMITTED
+			sessionId: 0 as I32
+			sessionEpoch: -1 as I32
+			topics: [FetchTopicRequest{ topic: topic; partitions: [pReq] }]
+			rackId: ""
+		}
+	}
+}
+
+/// Aborted transaction marker returned in `FetchPartitionResult` (v4+).
+pub struct AbortedTransaction {
+	pub producerId: I64
+	pub firstOffset: I64
+}
+
+/// Per-partition decoded result in a `FetchResponse`.
+pub struct FetchPartitionResult {
+	pub partitionIndex: I32
+	pub errorCode: KafkaErrorCode
+	pub highWatermark: I64
+	pub lastStableOffset: I64
+	pub logStartOffset: I64
+	pub abortedTransactions: List[AbortedTransaction]
+	pub preferredReadReplica: I32
+	pub rawRecords: List[U8]
+	pub batches: List[RecordBatch]
+	pub records: List[Record]
+}
+
+/// Per-topic results in a `FetchResponse`.
+pub struct FetchTopicResult {
+	pub topic: String
+	pub partitions: List[FetchPartitionResult]
+}
+
+/// Decoded `Fetch` response (v4–v11).
+pub struct FetchResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub errorCode: KafkaErrorCode
+	pub sessionId: I32
+	pub responses: List[FetchTopicResult]
+}
+
+/// Encodes a framed `Fetch` request (v4–v11).
+pub fun EncodeFetchRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: FetchRequest) -> List[U8] ! String {
+	if apiVersion < 4 as I16 || apiVersion > 11 as I16 {
+		return .Err("kafka: unsupported Fetch version " + I64ToString(apiVersion as I64) + " (supported: 4..11)")
+	}
+	var w = WireWriter.New()
+	let hdr = RequestHeader.New(API_FETCH, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+
+	w.WriteI32(req.replicaId)
+	w.WriteI32(req.maxWaitMs)
+	w.WriteI32(req.minBytes)
+	w.WriteI32(req.maxBytes)
+	w.WriteI8(req.isolationLevel)
+
+	if apiVersion >= 7 as I16 {
+		w.WriteI32(req.sessionId)
+		w.WriteI32(req.sessionEpoch)
+	}
+
+	w.WriteArrayLen(req.topics.Len())
+	var ti: I64 = 0
+	for ti < req.topics.Len() {
+		let t = req.topics[ti]
+		w.WriteString(t.topic)
+		w.WriteArrayLen(t.partitions.Len())
+		var pi: I64 = 0
+		for pi < t.partitions.Len() {
+			let p = t.partitions[pi]
+			w.WriteI32(p.partition)
+			if apiVersion >= 9 as I16 {
+				w.WriteI32(p.currentLeaderEpoch)
+			}
+			w.WriteI64(p.fetchOffset)
+			if apiVersion >= 5 as I16 {
+				w.WriteI64(p.logStartOffset)
+			}
+			w.WriteI32(p.partitionMaxBytes)
+			pi += 1
+		}
+		ti += 1
+	}
+
+	if apiVersion >= 7 as I16 {
+		// forgotten_topics_data (empty array)
+		w.WriteArrayLen(0)
+	}
+	if apiVersion >= 11 as I16 {
+		w.WriteString(req.rackId)
+	}
+
+	.Ok(FrameKafkaPacket(w.Bytes()))
+}
+
+/// Decodes a `Fetch` response (v4–v11) from unframed payload bytes, including
+/// RecordBatch v2 decoding and flattening of all data records.
+pub fun DecodeFetchResponse(apiVersion: I16, payload: List[U8]) -> FetchResponse ! String {
+	if apiVersion < 4 as I16 || apiVersion > 11 as I16 {
+		return .Err("kafka: unsupported Fetch version " + I64ToString(apiVersion as I64) + " (supported: 4..11)")
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+
+	let throttleMs = try r.ReadI32()
+	var topErr: KafkaErrorCode = .None
+	var sessionId: I32 = 0 as I32
+	if apiVersion >= 7 as I16 {
+		topErr = KafkaErrorCode.FromCode(try r.ReadI16())
+		sessionId = try r.ReadI32()
+	}
+
+	let topicCount = try r.ReadArrayLen()
+	let responses: List[FetchTopicResult] = []
+	var ti: I64 = 0
+	for ti < topicCount {
+		let topicName = try r.ReadString()
+		let partCount = try r.ReadArrayLen()
+		let parts: List[FetchPartitionResult] = []
+		var pi: I64 = 0
+		for pi < partCount {
+			let partIdx = try r.ReadI32()
+			let pErr = KafkaErrorCode.FromCode(try r.ReadI16())
+			let highWatermark = try r.ReadI64()
+			let lastStableOffset = try r.ReadI64()
+			var logStartOffset: I64 = -1
+			if apiVersion >= 5 as I16 {
+				logStartOffset = try r.ReadI64()
+			}
+
+			let abortedCount = try r.ReadArrayLen()
+			let aborted: List[AbortedTransaction] = []
+			if abortedCount > 0 {
+				var ai: I64 = 0
+				for ai < abortedCount {
+					let prodId = try r.ReadI64()
+					let firstOff = try r.ReadI64()
+					aborted.Push(AbortedTransaction{ producerId: prodId; firstOffset: firstOff })
+					ai += 1
+				}
+			}
+
+			var preferredReadReplica: I32 = -1 as I32
+			if apiVersion >= 11 as I16 {
+				preferredReadReplica = try r.ReadI32()
+			}
+
+			let rawOpt = try r.ReadNullableBytes()
+			let emptyRaw: List[U8] = []
+			let rawBytes = match rawOpt {
+				.Some(bs) => bs
+				.None => emptyRaw
+			}
+
+			var batches: List[RecordBatch] = []
+			let flatRecords: List[Record] = []
+			if rawBytes.Len() > 0 {
+				batches = try DecodeRecordBatches(rawBytes)
+				var bi: I64 = 0
+				for bi < batches.Len() {
+					let batch = batches[bi]
+					if !batch.IsControlBatch() {
+						var ri: I64 = 0
+						for ri < batch.records.Len() {
+							flatRecords.Push(batch.records[ri])
+							ri += 1
+						}
+					}
+					bi += 1
+				}
+			}
+
+			parts.Push(FetchPartitionResult{
+				partitionIndex: partIdx
+				errorCode: pErr
+				highWatermark: highWatermark
+				lastStableOffset: lastStableOffset
+				logStartOffset: logStartOffset
+				abortedTransactions: aborted
+				preferredReadReplica: preferredReadReplica
+				rawRecords: rawBytes
+				batches: batches
+				records: flatRecords
+			})
+			pi += 1
+		}
+		responses.Push(FetchTopicResult{ topic: topicName; partitions: parts })
+		ti += 1
+	}
+
+	.Ok(FetchResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		errorCode: topErr
+		sessionId: sessionId
+		responses: responses
+	})
+}
+
+// ============================================================================
+// 6. ListOffsets (API Key 2, v1–v5)
+// ============================================================================
+
+/// Partition timestamp query in a `ListOffsetsRequest`.
+pub struct ListOffsetPartitionRequest {
+	pub partitionIndex: I32
+	pub currentLeaderEpoch: I32
+	pub timestamp: I64
+}
+
+/// Per-topic queries in a `ListOffsetsRequest`.
+pub struct ListOffsetTopicRequest {
+	pub name: String
+	pub partitions: List[ListOffsetPartitionRequest]
+}
+
+/// Request payload for `ListOffsets` (v1–v5).
+pub struct ListOffsetsRequest {
+	pub replicaId: I32
+	pub isolationLevel: I8
+	pub topics: List[ListOffsetTopicRequest]
+}
+
+/// Per-partition offset lookup result in `ListOffsetsResponse`.
+pub struct ListOffsetPartitionResult {
+	pub partitionIndex: I32
+	pub errorCode: KafkaErrorCode
+	pub timestamp: I64
+	pub offset: I64
+	pub leaderEpoch: I32
+}
+
+/// Per-topic results in `ListOffsetsResponse`.
+pub struct ListOffsetTopicResult {
+	pub name: String
+	pub partitions: List[ListOffsetPartitionResult]
+}
+
+/// Decoded `ListOffsets` response (v1–v5).
+pub struct ListOffsetsResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub topics: List[ListOffsetTopicResult]
+}
+
+/// Encodes a framed `ListOffsets` request (v1–v5).
+pub fun EncodeListOffsetsRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: ListOffsetsRequest) -> List[U8] ! String {
+	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
+		return .Err("kafka: unsupported ListOffsets version " + I64ToString(apiVersion as I64) + " (supported: 1..5)")
+	}
+	var w = WireWriter.New()
+	let hdr = RequestHeader.New(API_LIST_OFFSETS, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+
+	w.WriteI32(req.replicaId)
+	if apiVersion >= 2 as I16 {
+		w.WriteI8(req.isolationLevel)
+	}
+
+	w.WriteArrayLen(req.topics.Len())
+	var ti: I64 = 0
+	for ti < req.topics.Len() {
+		let t = req.topics[ti]
+		w.WriteString(t.name)
+		w.WriteArrayLen(t.partitions.Len())
+		var pi: I64 = 0
+		for pi < t.partitions.Len() {
+			let p = t.partitions[pi]
+			w.WriteI32(p.partitionIndex)
+			if apiVersion >= 4 as I16 {
+				w.WriteI32(p.currentLeaderEpoch)
+			}
+			w.WriteI64(p.timestamp)
+			pi += 1
+		}
+		ti += 1
+	}
+
+	.Ok(FrameKafkaPacket(w.Bytes()))
+}
+
+/// Decodes a `ListOffsets` response (v1–v5) from unframed payload bytes.
+pub fun DecodeListOffsetsResponse(apiVersion: I16, payload: List[U8]) -> ListOffsetsResponse ! String {
+	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
+		return .Err("kafka: unsupported ListOffsets version " + I64ToString(apiVersion as I64) + " (supported: 1..5)")
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+
+	var throttleMs: I32 = 0 as I32
+	if apiVersion >= 2 as I16 {
+		throttleMs = try r.ReadI32()
+	}
+
+	let topicCount = try r.ReadArrayLen()
+	let topics: List[ListOffsetTopicResult] = []
+	var ti: I64 = 0
+	for ti < topicCount {
+		let name = try r.ReadString()
+		let partCount = try r.ReadArrayLen()
+		let parts: List[ListOffsetPartitionResult] = []
+		var pi: I64 = 0
+		for pi < partCount {
+			let idx = try r.ReadI32()
+			let ec = KafkaErrorCode.FromCode(try r.ReadI16())
+			let ts = try r.ReadI64()
+			let off = try r.ReadI64()
+			var epoch: I32 = -1 as I32
+			if apiVersion >= 4 as I16 {
+				epoch = try r.ReadI32()
+			}
+			parts.Push(ListOffsetPartitionResult{
+				partitionIndex: idx
+				errorCode: ec
+				timestamp: ts
+				offset: off
+				leaderEpoch: epoch
+			})
+			pi += 1
+		}
+		topics.Push(ListOffsetTopicResult{ name: name; partitions: parts })
+		ti += 1
+	}
+
+	.Ok(ListOffsetsResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		topics: topics
+	})
+}
+
+// ============================================================================
+// 7. Consumer Group Basics: FindCoordinator, OffsetCommit, OffsetFetch
+// ============================================================================
+
+/// Request payload for `FindCoordinator` (v0–v2).
+pub struct FindCoordinatorRequest {
+	pub key: String
+	pub keyType: I8
+}
+
+/// Decoded `FindCoordinator` response (v0–v2).
+pub struct FindCoordinatorResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub errorCode: KafkaErrorCode
+	pub errorMessage: ?String
+	pub nodeId: I32
+	pub host: String
+	pub port: I32
+}
+
+/// Encodes a framed `FindCoordinator` request (v0–v2).
+pub fun EncodeFindCoordinatorRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: FindCoordinatorRequest) -> List[U8] ! String {
+	if apiVersion < 0 as I16 || apiVersion > 2 as I16 {
+		return .Err("kafka: unsupported FindCoordinator version " + I64ToString(apiVersion as I64) + " (supported: 0..2)")
+	}
+	var w = WireWriter.New()
+	let hdr = RequestHeader.New(API_FIND_COORDINATOR, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+
+	w.WriteString(req.key)
+	if apiVersion >= 1 as I16 {
+		w.WriteI8(req.keyType)
+	}
+	.Ok(FrameKafkaPacket(w.Bytes()))
+}
+
+/// Decodes a `FindCoordinator` response (v0–v2) from unframed payload bytes.
+pub fun DecodeFindCoordinatorResponse(apiVersion: I16, payload: List[U8]) -> FindCoordinatorResponse ! String {
+	if apiVersion < 0 as I16 || apiVersion > 2 as I16 {
+		return .Err("kafka: unsupported FindCoordinator version " + I64ToString(apiVersion as I64) + " (supported: 0..2)")
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+
+	var throttleMs: I32 = 0 as I32
+	if apiVersion >= 1 as I16 {
+		throttleMs = try r.ReadI32()
+	}
+	let ec = KafkaErrorCode.FromCode(try r.ReadI16())
+	var errMsg: ?String = .None
+	if apiVersion >= 1 as I16 {
+		errMsg = try r.ReadNullableString()
+	}
+	let nodeId = try r.ReadI32()
+	let host = try r.ReadString()
+	let port = try r.ReadI32()
+
+	.Ok(FindCoordinatorResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		errorCode: ec
+		errorMessage: errMsg
+		nodeId: nodeId
+		host: host
+		port: port
+	})
+}
+
+/// Partition offset commit entry in `OffsetCommitRequest`.
+pub struct OffsetCommitPartitionRequest {
+	pub partitionIndex: I32
+	pub committedOffset: I64
+	pub committedLeaderEpoch: I32
+	pub committedMetadata: ?String
+}
+
+/// Per-topic entries in `OffsetCommitRequest`.
+pub struct OffsetCommitTopicRequest {
+	pub name: String
+	pub partitions: List[OffsetCommitPartitionRequest]
+}
+
+/// Request payload for `OffsetCommit` (v2–v7).
+pub struct OffsetCommitRequest {
+	pub groupId: String
+	pub generationId: I32
+	pub memberId: String
+	pub groupInstanceId: ?String
+	pub retentionTimeMs: I64
+	pub topics: List[OffsetCommitTopicRequest]
+}
+
+/// Per-partition result in `OffsetCommitResponse`.
+pub struct OffsetCommitPartitionResult {
+	pub partitionIndex: I32
+	pub errorCode: KafkaErrorCode
+}
+
+/// Per-topic results in `OffsetCommitResponse`.
+pub struct OffsetCommitTopicResult {
+	pub name: String
+	pub partitions: List[OffsetCommitPartitionResult]
+}
+
+/// Decoded `OffsetCommit` response (v2–v7).
+pub struct OffsetCommitResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub topics: List[OffsetCommitTopicResult]
+}
+
+/// Encodes a framed `OffsetCommit` request (v2–v7).
+pub fun EncodeOffsetCommitRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: OffsetCommitRequest) -> List[U8] ! String {
+	if apiVersion < 2 as I16 || apiVersion > 7 as I16 {
+		return .Err("kafka: unsupported OffsetCommit version " + I64ToString(apiVersion as I64) + " (supported: 2..7)")
+	}
+	var w = WireWriter.New()
+	let hdr = RequestHeader.New(API_OFFSET_COMMIT, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+
+	w.WriteString(req.groupId)
+	w.WriteI32(req.generationId)
+	w.WriteString(req.memberId)
+	if apiVersion >= 7 as I16 {
+		w.WriteNullableString(req.groupInstanceId)
+	}
+	if apiVersion >= 2 as I16 && apiVersion <= 4 as I16 {
+		w.WriteI64(req.retentionTimeMs)
+	}
+
+	w.WriteArrayLen(req.topics.Len())
+	var ti: I64 = 0
+	for ti < req.topics.Len() {
+		let t = req.topics[ti]
+		w.WriteString(t.name)
+		w.WriteArrayLen(t.partitions.Len())
+		var pi: I64 = 0
+		for pi < t.partitions.Len() {
+			let p = t.partitions[pi]
+			w.WriteI32(p.partitionIndex)
+			w.WriteI64(p.committedOffset)
+			if apiVersion >= 6 as I16 {
+				w.WriteI32(p.committedLeaderEpoch)
+			}
+			w.WriteNullableString(p.committedMetadata)
+			pi += 1
+		}
+		ti += 1
+	}
+
+	.Ok(FrameKafkaPacket(w.Bytes()))
+}
+
+/// Decodes an `OffsetCommit` response (v2–v7) from unframed payload bytes.
+pub fun DecodeOffsetCommitResponse(apiVersion: I16, payload: List[U8]) -> OffsetCommitResponse ! String {
+	if apiVersion < 2 as I16 || apiVersion > 7 as I16 {
+		return .Err("kafka: unsupported OffsetCommit version " + I64ToString(apiVersion as I64) + " (supported: 2..7)")
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+
+	var throttleMs: I32 = 0 as I32
+	if apiVersion >= 3 as I16 {
+		throttleMs = try r.ReadI32()
+	}
+
+	let topicCount = try r.ReadArrayLen()
+	let topics: List[OffsetCommitTopicResult] = []
+	var ti: I64 = 0
+	for ti < topicCount {
+		let name = try r.ReadString()
+		let partCount = try r.ReadArrayLen()
+		let parts: List[OffsetCommitPartitionResult] = []
+		var pi: I64 = 0
+		for pi < partCount {
+			let idx = try r.ReadI32()
+			let ec = KafkaErrorCode.FromCode(try r.ReadI16())
+			parts.Push(OffsetCommitPartitionResult{ partitionIndex: idx; errorCode: ec })
+			pi += 1
+		}
+		topics.Push(OffsetCommitTopicResult{ name: name; partitions: parts })
+		ti += 1
+	}
+
+	.Ok(OffsetCommitResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		topics: topics
+	})
+}
+
+/// Topic/partition filter entry in `OffsetFetchRequest`.
+pub struct OffsetFetchTopicRequest {
+	pub name: String
+	pub partitionIndexes: List[I32]
+}
+
+/// Request payload for `OffsetFetch` (v1–v5).
+pub struct OffsetFetchRequest {
+	pub groupId: String
+	/// `.None` requests all committed offsets for the group (supported in v2+).
+	pub topics: ?List[OffsetFetchTopicRequest]
+}
+
+/// Per-partition committed offset result in `OffsetFetchResponse`.
+pub struct OffsetFetchPartitionResult {
+	pub partitionIndex: I32
+	pub committedOffset: I64
+	pub committedLeaderEpoch: I32
+	pub metadata: ?String
+	pub errorCode: KafkaErrorCode
+}
+
+/// Per-topic results in `OffsetFetchResponse`.
+pub struct OffsetFetchTopicResult {
+	pub name: String
+	pub partitions: List[OffsetFetchPartitionResult]
+}
+
+/// Decoded `OffsetFetch` response (v1–v5).
+pub struct OffsetFetchResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub topics: List[OffsetFetchTopicResult]
+	pub errorCode: KafkaErrorCode
+}
+
+/// Encodes a framed `OffsetFetch` request (v1–v5).
+pub fun EncodeOffsetFetchRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: OffsetFetchRequest) -> List[U8] ! String {
+	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
+		return .Err("kafka: unsupported OffsetFetch version " + I64ToString(apiVersion as I64) + " (supported: 1..5)")
+	}
+	var w = WireWriter.New()
+	let hdr = RequestHeader.New(API_OFFSET_FETCH, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+
+	w.WriteString(req.groupId)
+	match req.topics {
+		.None => {
+			if apiVersion < 2 as I16 {
+				w.WriteArrayLen(0)
+			} else {
+				w.WriteArrayLen(-1)
+			}
+		}
+		.Some(ts) => {
+			w.WriteArrayLen(ts.Len())
+			var ti: I64 = 0
+			for ti < ts.Len() {
+				let t = ts[ti]
+				w.WriteString(t.name)
+				w.WriteArrayLen(t.partitionIndexes.Len())
+				var pi: I64 = 0
+				for pi < t.partitionIndexes.Len() {
+					w.WriteI32(t.partitionIndexes[pi])
+					pi += 1
+				}
+				ti += 1
+			}
+		}
+	}
+
+	.Ok(FrameKafkaPacket(w.Bytes()))
+}
+
+/// Decodes an `OffsetFetch` response (v1–v5) from unframed payload bytes.
+pub fun DecodeOffsetFetchResponse(apiVersion: I16, payload: List[U8]) -> OffsetFetchResponse ! String {
+	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
+		return .Err("kafka: unsupported OffsetFetch version " + I64ToString(apiVersion as I64) + " (supported: 1..5)")
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+
+	var throttleMs: I32 = 0 as I32
+	if apiVersion >= 3 as I16 {
+		throttleMs = try r.ReadI32()
+	}
+
+	let topicCount = try r.ReadArrayLen()
+	let topics: List[OffsetFetchTopicResult] = []
+	var ti: I64 = 0
+	for ti < topicCount {
+		let name = try r.ReadString()
+		let partCount = try r.ReadArrayLen()
+		let parts: List[OffsetFetchPartitionResult] = []
+		var pi: I64 = 0
+		for pi < partCount {
+			let idx = try r.ReadI32()
+			let off = try r.ReadI64()
+			var epoch: I32 = -1 as I32
+			if apiVersion >= 5 as I16 {
+				epoch = try r.ReadI32()
+			}
+			let meta = try r.ReadNullableString()
+			let ec = KafkaErrorCode.FromCode(try r.ReadI16())
+			parts.Push(OffsetFetchPartitionResult{
+				partitionIndex: idx
+				committedOffset: off
+				committedLeaderEpoch: epoch
+				metadata: meta
+				errorCode: ec
+			})
+			pi += 1
+		}
+		topics.Push(OffsetFetchTopicResult{ name: name; partitions: parts })
+		ti += 1
+	}
+
+	var topErr: KafkaErrorCode = .None
+	if apiVersion >= 2 as I16 {
+		topErr = KafkaErrorCode.FromCode(try r.ReadI16())
+	}
+
+	.Ok(OffsetFetchResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		topics: topics
+		errorCode: topErr
+	})
+}

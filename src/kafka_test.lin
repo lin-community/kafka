@@ -1,0 +1,877 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+// --- RFC 3720 CRC32C Vectors ---
+
+@Test
+fun TestCrc32cRfc3720Vectors(t: ^testing.Test) {
+	// Standard RFC 3720 / iSCSI check vector: "123456789" -> 0xE3069283
+	let check = Crc32cString("123456789")
+	t.Assert(check == 0xE3069283 as U32, "CRC32C('123456789') must equal 0xE3069283")
+	t.Assert(Crc32c(StringToBytes("123456789")) == 0xE3069283 as U32, "Crc32c bytes vector mismatch")
+
+	// Empty buffer -> 0
+	let empty: List[U8] = []
+	t.Assert(Crc32c(empty) == 0 as U32, "CRC32C('') must equal 0")
+
+	// Streaming incremental update matches one-shot calculation
+	let part1 = StringToBytes("1234")
+	let part2 = StringToBytes("56789")
+	let c1 = Crc32cUpdate(0 as U32, part1, 0, part1.Len())
+	let c2 = Crc32cUpdate(c1, part2, 0, part2.Len())
+	t.Assert(c2 == 0xE3069283 as U32, "incremental CRC32C mismatch")
+
+	// RFC 3720 Appendix B.4: 32 bytes of 0x00 -> 0x8A9136AA
+	let zeros: List[U8] = []
+	var i: I64 = 0
+	for i < 32 {
+		zeros.Push(0x00 as U8)
+		i += 1
+	}
+	t.Assert(Crc32c(zeros) == 0x8A9136AA as U32, "CRC32C(32x0x00) mismatch")
+
+	// RFC 3720 Appendix B.4: 32 bytes of 0xFF -> 0x62A8AB43
+	let ones: List[U8] = []
+	i = 0
+	for i < 32 {
+		ones.Push(0xFF as U8)
+		i += 1
+	}
+	t.Assert(Crc32c(ones) == 0x62A8AB43 as U32, "CRC32C(32x0xFF) mismatch")
+
+	// RFC 3720 Appendix B.4: 32 ascending bytes 0x00..0x1F -> 0x46DD794E
+	let asc: List[U8] = []
+	i = 0
+	for i < 32 {
+		asc.Push(i as U8)
+		i += 1
+	}
+	t.Assert(Crc32c(asc) == 0x46DD794E as U32, "CRC32C(0x00..0x1F) mismatch")
+
+	// RFC 3720 Appendix B.4: 32 descending bytes 0x1F..0x00 -> 0x113FDB5C
+	let desc: List[U8] = []
+	i = 31
+	for i >= 0 {
+		desc.Push(i as U8)
+		i -= 1
+	}
+	t.Assert(Crc32c(desc) == 0x113FDB5C as U32, "CRC32C(0x1F..0x00) mismatch")
+}
+
+// --- Varint / ZigZag / Compact Codec Tests ---
+
+@Test
+fun TestVarintAndZigZagCodecs(t: ^testing.Test) {
+	// Known ZigZag 32-bit mappings
+	t.Assert(ZigZagEncode32(0 as I32) == 0 as U32, "zigzag(0)")
+	t.Assert(ZigZagEncode32(-1 as I32) == 1 as U32, "zigzag(-1)")
+	t.Assert(ZigZagEncode32(1 as I32) == 2 as U32, "zigzag(1)")
+	t.Assert(ZigZagEncode32(-2 as I32) == 3 as U32, "zigzag(-2)")
+	t.Assert(ZigZagEncode32(2147483647 as I32) == 4294967294 as U32, "zigzag(I32_MAX)")
+	t.Assert(ZigZagEncode32((-2147483647 - 1) as I32) == 4294967295 as U32, "zigzag(I32_MIN)")
+
+	let vals32: List[I32] = [0 as I32, 1 as I32, -1 as I32, 2 as I32, -2 as I32, 63 as I32, -64 as I32, 64 as I32, -65 as I32, 8191 as I32, -8192 as I32, 1000000 as I32, -1000000 as I32, 2147483647 as I32, (-2147483647 - 1) as I32]
+	var w = WireWriter.New()
+	var i: I64 = 0
+	for i < vals32.Len() {
+		w.WriteVarint(vals32[i])
+		i += 1
+	}
+
+	let vals64: List[I64] = [0, 1, -1, 127, -128, 1700000000000, -1700000000000, 9223372036854775807, -9223372036854775807 - 1]
+	i = 0
+	for i < vals64.Len() {
+		w.WriteVarlong(vals64[i])
+		i += 1
+	}
+
+	let uvals: List[U32] = [0 as U32, 1 as U32, 127 as U32, 128 as U32, 16383 as U32, 16384 as U32, 0xFFFFFFFF as U32]
+	i = 0
+	for i < uvals.Len() {
+		w.WriteUvarint32(uvals[i])
+		i += 1
+	}
+
+	var r = WireReader.New(w.Bytes())
+	i = 0
+	for i < vals32.Len() {
+		match r.ReadVarint() {
+			.Ok(v) => t.Assert(v == vals32[i], "varint32 round-trip mismatch")
+			.Err(e) => t.Fail("ReadVarint failed: " + e)
+		}
+		i += 1
+	}
+	i = 0
+	for i < vals64.Len() {
+		match r.ReadVarlong() {
+			.Ok(v) => t.Equal(v, vals64[i])
+			.Err(e) => t.Fail("ReadVarlong failed: " + e)
+		}
+		i += 1
+	}
+	i = 0
+	for i < uvals.Len() {
+		match r.ReadUvarint32() {
+			.Ok(v) => t.Assert(v == uvals[i], "uvarint32 round-trip mismatch")
+			.Err(e) => t.Fail("ReadUvarint32 failed: " + e)
+		}
+		i += 1
+	}
+	t.Equal(r.Remaining(), 0)
+}
+
+@Test
+fun TestCompactStringsBytesAndTaggedFields(t: ^testing.Test) {
+	var w = WireWriter.New()
+	w.WriteString("topic-a")
+	w.WriteNullableString(.None)
+	w.WriteNullableString(.Some("client-1"))
+	w.WriteCompactString("compact-hello")
+	w.WriteCompactNullableString(.None)
+	w.WriteCompactNullableString(.Some("rack-us-east-1"))
+	w.WriteBytes([0x01 as U8, 0x02 as U8, 0xFF as U8])
+	w.WriteNullableBytes(.None)
+	w.WriteCompactBytes([0xAA as U8, 0xBB as U8])
+	w.WriteCompactNullableBytes(.None)
+	w.WriteCompactArrayLen(-1)
+	w.WriteCompactArrayLen(0)
+	w.WriteCompactArrayLen(4)
+	w.WriteTaggedFields([TaggedField.New(0 as U32, [0x42 as U8]), TaggedField.New(7 as U32, StringToBytes("ext"))])
+
+	var r = WireReader.New(w.Bytes())
+	match r.ReadString() {
+		.Ok(s) => t.Equal(s, "topic-a")
+		.Err(e) => t.Fail(e)
+	}
+	match r.ReadNullableString() {
+		.Ok(.None) => {}
+		_ => t.Fail("expected None nullable string")
+	}
+	match r.ReadNullableString() {
+		.Ok(.Some(s)) => t.Equal(s, "client-1")
+		_ => t.Fail("expected Some nullable string")
+	}
+	match r.ReadCompactString() {
+		.Ok(s) => t.Equal(s, "compact-hello")
+		.Err(e) => t.Fail(e)
+	}
+	match r.ReadCompactNullableString() {
+		.Ok(.None) => {}
+		_ => t.Fail("expected None compact nullable string")
+	}
+	match r.ReadCompactNullableString() {
+		.Ok(.Some(s)) => t.Equal(s, "rack-us-east-1")
+		_ => t.Fail("expected Some compact nullable string")
+	}
+	match r.ReadBytes() {
+		.Ok(bs) => t.Assert(BytesEqual(bs, [0x01 as U8, 0x02 as U8, 0xFF as U8]), "bytes mismatch")
+		.Err(e) => t.Fail(e)
+	}
+	match r.ReadNullableBytes() {
+		.Ok(.None) => {}
+		_ => t.Fail("expected None nullable bytes")
+	}
+	match r.ReadCompactBytes() {
+		.Ok(bs) => t.Assert(BytesEqual(bs, [0xAA as U8, 0xBB as U8]), "compact bytes mismatch")
+		.Err(e) => t.Fail(e)
+	}
+	match r.ReadCompactNullableBytes() {
+		.Ok(.None) => {}
+		_ => t.Fail("expected None compact nullable bytes")
+	}
+	match r.ReadCompactArrayLen() {
+		.Ok(n) => t.Equal(n, -1)
+		.Err(e) => t.Fail(e)
+	}
+	match r.ReadCompactArrayLen() {
+		.Ok(n) => t.Equal(n, 0)
+		.Err(e) => t.Fail(e)
+	}
+	match r.ReadCompactArrayLen() {
+		.Ok(n) => t.Equal(n, 4)
+		.Err(e) => t.Fail(e)
+	}
+	match r.ReadTaggedFields() {
+		.Ok(tags) => {
+			t.Equal(tags.Len(), 2)
+			t.Assert(tags[0].tag == 0 as U32, "tag 0 mismatch")
+			t.Assert(BytesEqual(tags[0].data, [0x42 as U8]), "tag 0 data mismatch")
+			t.Assert(tags[1].tag == 7 as U32, "tag 1 mismatch")
+			t.Equal(BytesToString(tags[1].data), "ext")
+		}
+		.Err(e) => t.Fail(e)
+	}
+	t.Equal(r.Remaining(), 0)
+}
+
+@Test
+fun TestFramingAndHeaders(t: ^testing.Test) {
+	// Partial buffer unframing
+	let payload = StringToBytes("hello-kafka")
+	let framed = FrameKafkaPacket(payload)
+	t.Equal(framed.Len(), 4 + payload.Len())
+
+	let partial = SliceBytes(framed, 0, 6)
+	match UnframeKafkaPacket(partial, 0) {
+		.Ok(.None) => {}
+		_ => t.Fail("expected .None for partial frame")
+	}
+	match UnframeKafkaPacket(framed, 0) {
+		.Ok(.Some(pair)) => {
+			t.Assert(BytesEqual(pair.0, payload), "unframed payload mismatch")
+			t.Equal(pair.1, framed.Len())
+		}
+		_ => t.Fail("expected complete frame")
+	}
+
+	// RequestHeader v1 vs v2 (KIP-482: v2 keeps INT16 nullable string + TAG_BUFFER)
+	var w1 = WireWriter.New()
+	let h1 = RequestHeader.New(API_METADATA, 4 as I16, 42 as I32, .Some("lin-cli"))
+	h1.EncodeTo(var w1, 1 as I16)
+	var r1 = WireReader.New(w1.Bytes())
+	match RequestHeader.DecodeFrom(var r1, 1 as I16) {
+		.Ok(dec) => {
+			t.Assert(dec.apiKey == API_METADATA, "apiKey mismatch")
+			t.Assert(dec.apiVersion == 4 as I16, "apiVersion mismatch")
+			t.Assert(dec.correlationId == 42 as I32, "correlationId mismatch")
+			match dec.clientId {
+				.Some(c) => t.Equal(c, "lin-cli")
+				.None => t.Fail("expected clientId")
+			}
+		}
+		.Err(e) => t.Fail(e)
+	}
+
+	var w2 = WireWriter.New()
+	let h2 = RequestHeader.New(API_API_VERSIONS, 3 as I16, 99 as I32, .Some("lin-v2"))
+	h2.EncodeTo(var w2, 2 as I16)
+	// Exact wire length: 2 (apiKey) + 2 (apiVersion) + 4 (cid) + 2 (strLen) + 6 ("lin-v2") + 1 (empty tags) = 17
+	t.Equal(w2.Len(), 17)
+	var r2 = WireReader.New(w2.Bytes())
+	match RequestHeader.DecodeFrom(var r2, 2 as I16) {
+		.Ok(dec) => {
+			t.Assert(dec.apiKey == API_API_VERSIONS, "v2 apiKey mismatch")
+			t.Assert(dec.correlationId == 99 as I32, "v2 correlationId mismatch")
+			match dec.clientId {
+				.Some(c) => t.Equal(c, "lin-v2")
+				.None => t.Fail("expected v2 clientId")
+			}
+			t.Equal(dec.taggedFields.Len(), 0)
+		}
+		.Err(e) => t.Fail(e)
+	}
+
+	// ResponseHeader v0 and v1
+	var rw0 = WireWriter.New()
+	ResponseHeader.New(123 as I32).EncodeTo(var rw0, 0 as I16)
+	t.Equal(rw0.Len(), 4)
+	var rr0 = WireReader.New(rw0.Bytes())
+	match ResponseHeader.DecodeFrom(var rr0, 0 as I16) {
+		.Ok(dec) => t.Assert(dec.correlationId == 123 as I32, "resp hdr v0 cid mismatch")
+		.Err(e) => t.Fail(e)
+	}
+
+	var rw1 = WireWriter.New()
+	ResponseHeader.New(456 as I32).EncodeTo(var rw1, 1 as I16)
+	t.Equal(rw1.Len(), 5)
+	var rr1 = WireReader.New(rw1.Bytes())
+	match ResponseHeader.DecodeFrom(var rr1, 1 as I16) {
+		.Ok(dec) => t.Assert(dec.correlationId == 456 as I32, "resp hdr v1 cid mismatch")
+		.Err(e) => t.Fail(e)
+	}
+}
+
+// --- KafkaErrorCode Tests ---
+
+@Test
+fun TestKafkaErrorCodes(t: ^testing.Test) {
+	t.Assert(KafkaErrorCode.FromCode(0 as I16) == .None, "0 -> None")
+	t.Assert(KafkaErrorCode.FromCode(0 as I16).IsOk(), "None.IsOk()")
+	t.Assert(KafkaErrorCode.FromCode(3 as I16) == .UnknownTopicOrPartition, "3 -> UnknownTopicOrPartition")
+	t.Assert(KafkaErrorCode.FromCode(6 as I16) == .NotLeaderOrFollower, "6 -> NotLeaderOrFollower")
+	t.Assert(KafkaErrorCode.FromCode(36 as I16) == .TopicAlreadyExists, "36 -> TopicAlreadyExists")
+	t.Assert(KafkaErrorCode.FromCode(3 as I16).IsRetriable(), "UnknownTopicOrPartition is retriable")
+	t.Assert(!KafkaErrorCode.FromCode(36 as I16).IsRetriable(), "TopicAlreadyExists is not retriable")
+	t.Equal(KafkaErrorCode.FromCode(36 as I16).Name(), "TOPIC_ALREADY_EXISTS")
+
+	let unk = KafkaErrorCode.FromCode(999 as I16)
+	t.Assert(unk.Code() == 999 as I16, "unknown error code preserved")
+	t.Assert(!unk.IsOk(), "unknown error is not ok")
+}
+
+// --- RecordBatch v2 Full Round-Trip & Integrity Tests ---
+
+@Test
+fun TestRecordBatchV2RoundTripAndIntegrity(t: ^testing.Test) {
+	let rec0 = Record.FromStrings("order-1", "payload-alpha").WithTimestamp(1710000000000).WithOffset(100).WithHeader("trace-id", "abc-123").WithHeader("content-type", "application/json")
+
+	let rec1 = Record.New(.None, .Some([0x00 as U8, 0x01 as U8, 0x7F as U8, 0x80 as U8, 0xFF as U8]), [RecordHeader.New("empty-val", .None), RecordHeader.FromString("source", "lin")]).WithTimestamp(1710000000250).WithOffset(101)
+
+	let rec2 = Record.New(.Some(StringToBytes("tombstone-key")), .None, []).WithTimestamp(1710000001000).WithOffset(102)
+
+	let batch = RecordBatch{
+		baseOffset: 100
+		partitionLeaderEpoch: 7 as I32
+		magic: RECORD_BATCH_MAGIC_V2
+		crc: 0 as U32
+		attributes: COMPRESSION_NONE
+		lastOffsetDelta: 2 as I32
+		baseTimestamp: 1710000000000
+		maxTimestamp: 1710000001000
+		producerId: 555
+		producerEpoch: 3 as I16
+		baseSequence: 10 as I32
+		records: [rec0, rec1, rec2]
+	}
+
+	let wire = batch.Encode()
+	t.Assert(wire.Len() > RECORD_BATCH_HEADER_SIZE, "encoded batch too short")
+	t.Assert(wire[16] == 2 as U8, "magic byte at offset 16 must be 2")
+
+	// Decode and verify every field
+	let dec = match DecodeRecordBatch(wire) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("DecodeRecordBatch failed: " + e)
+			return
+		}
+	}
+
+	t.Equal(dec.baseOffset, 100)
+	t.Assert(dec.partitionLeaderEpoch == 7 as I32, "partitionLeaderEpoch mismatch")
+	t.Assert(dec.magic == 2 as I8, "magic mismatch")
+	t.Assert(dec.crc != 0 as U32, "CRC32C must be populated")
+	t.Assert(dec.lastOffsetDelta == 2 as I32, "lastOffsetDelta mismatch")
+	t.Equal(dec.baseTimestamp, 1710000000000)
+	t.Equal(dec.maxTimestamp, 1710000001000)
+	t.Equal(dec.producerId, 555)
+	t.Assert(dec.producerEpoch == 3 as I16, "producerEpoch mismatch")
+	t.Assert(dec.baseSequence == 10 as I32, "baseSequence mismatch")
+	t.Equal(dec.records.Len(), 3)
+
+	// Record 0
+	t.Equal(dec.records[0].offset, 100)
+	t.Equal(dec.records[0].timestamp, 1710000000000)
+	match dec.records[0].KeyString() {
+		.Some(k) => t.Equal(k, "order-1")
+		.None => t.Fail("rec0 key missing")
+	}
+	match dec.records[0].ValueString() {
+		.Some(v) => t.Equal(v, "payload-alpha")
+		.None => t.Fail("rec0 value missing")
+	}
+	t.Equal(dec.records[0].headers.Len(), 2)
+	t.Equal(dec.records[0].headers[0].key, "trace-id")
+	match dec.records[0].headers[0].ValueString() {
+		.Some(v) => t.Equal(v, "abc-123")
+		.None => t.Fail("rec0 header 0 missing")
+	}
+	t.Equal(dec.records[0].headers[1].key, "content-type")
+	match dec.records[0].headers[1].ValueString() {
+		.Some(v) => t.Equal(v, "application/json")
+		.None => t.Fail("rec0 header 1 missing")
+	}
+
+	// Record 1 (null key, binary value, null header value)
+	t.Equal(dec.records[1].offset, 101)
+	t.Equal(dec.records[1].timestamp, 1710000000250)
+	match dec.records[1].key {
+		.None => {}
+		.Some(_) => t.Fail("rec1 key must be null")
+	}
+	match dec.records[1].value {
+		.Some(bs) => t.Assert(BytesEqual(bs, [0x00 as U8, 0x01 as U8, 0x7F as U8, 0x80 as U8, 0xFF as U8]), "rec1 binary value mismatch")
+		.None => t.Fail("rec1 value missing")
+	}
+	t.Equal(dec.records[1].headers.Len(), 2)
+	t.Equal(dec.records[1].headers[0].key, "empty-val")
+	match dec.records[1].headers[0].value {
+		.None => {}
+		.Some(_) => t.Fail("rec1 header 0 value must be null")
+	}
+	t.Equal(dec.records[1].headers[1].key, "source")
+	match dec.records[1].headers[1].ValueString() {
+		.Some(v) => t.Equal(v, "lin")
+		.None => t.Fail("rec1 header 1 missing")
+	}
+
+	// Record 2 (tombstone: non-null key, null value)
+	t.Equal(dec.records[2].offset, 102)
+	t.Equal(dec.records[2].timestamp, 1710000001000)
+	match dec.records[2].KeyString() {
+		.Some(k) => t.Equal(k, "tombstone-key")
+		.None => t.Fail("rec2 key missing")
+	}
+	match dec.records[2].value {
+		.None => {}
+		.Some(_) => t.Fail("rec2 tombstone value must be null")
+	}
+
+	// Tamper 1 bit in payload -> CRC32C check MUST fail!
+	let tampered = SliceBytes(wire, 0, wire.Len())
+	let lastIdx = tampered.Len() - 1
+	tampered[lastIdx] = tampered[lastIdx] ^ 0x01 as U8
+	if let .Ok(_) = DecodeRecordBatch(tampered) {
+		t.Fail("expected CRC32C mismatch error on tampered RecordBatch")
+	}
+
+	// Multi-batch decoding + truncated trailing batch ignored gracefully
+	let batch2 = RecordBatch.FromRecords([Record.FromStrings("k2", "v2")], 1710000002000)
+	let wire2 = batch2.Encode()
+	var combined = WireWriter.New()
+	combined.WriteRawBytes(wire)
+	combined.WriteRawBytes(wire2)
+	// Append 20 bytes of a partial 3rd batch (simulating Fetch max_bytes truncation)
+	combined.WriteRawBytes(SliceBytes(wire2, 0, 20))
+
+	match DecodeRecordBatches(combined.Bytes()) {
+		.Ok(batches) => {
+			t.Equal(batches.Len(), 2)
+			t.Equal(batches[0].records.Len(), 3)
+			t.Equal(batches[1].records.Len(), 1)
+		}
+		.Err(e) => t.Fail("DecodeRecordBatches failed: " + e)
+	}
+}
+
+// --- Protocol Wire Codec Tests ---
+
+@Test
+fun TestApiVersionsWireCodecs(t: ^testing.Test) {
+	// v0 request & response
+	let req0 = match EncodeApiVersionsRequest(0 as I16, 1 as I32, .Some("test"), ApiVersionsRequest.Default()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(req0.Len() > 4, "v0 req framed")
+
+	var resp0 = WireWriter.New()
+	ResponseHeader.New(1 as I32).EncodeTo(var resp0, 0 as I16)
+	resp0.WriteI16(0 as I16) // error_code = None
+	resp0.WriteArrayLen(2)
+	resp0.WriteI16(API_PRODUCE)
+	resp0.WriteI16(0 as I16)
+	resp0.WriteI16(9 as I16)
+	resp0.WriteI16(API_API_VERSIONS)
+	resp0.WriteI16(0 as I16)
+	resp0.WriteI16(3 as I16)
+
+	match DecodeApiVersionsResponse(0 as I16, resp0.Bytes()) {
+		.Ok(r) => {
+			t.Assert(r.correlationId == 1 as I32, "v0 cid")
+			t.Assert(r.errorCode == .None, "v0 err")
+			t.Equal(r.apiKeys.Len(), 2)
+			match r.Negotiate(API_PRODUCE, 3 as I16, 7 as I16) {
+				.Some(v) => t.Assert(v == 7 as I16, "negotiated Produce v7")
+				.None => t.Fail("expected Produce version")
+			}
+		}
+		.Err(e) => t.Fail(e)
+	}
+
+	// v3 flexible request & ResponseHeader v0 + flexible body response
+	let req3 = match EncodeApiVersionsRequest(3 as I16, 7 as I32, .Some("lin-kafka"), ApiVersionsRequest.Default()) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(req3.Len() > 20, "v3 req framed")
+
+	var resp3 = WireWriter.New()
+	ResponseHeader.New(7 as I32).EncodeTo(var resp3, 0 as I16) // ALWAYS v0 header!
+	resp3.WriteI16(0 as I16)
+	resp3.WriteCompactArrayLen(1)
+	resp3.WriteI16(API_FETCH)
+	resp3.WriteI16(0 as I16)
+	resp3.WriteI16(12 as I16)
+	resp3.WriteEmptyTaggedFields()
+	resp3.WriteI32(15 as I32) // throttle_time_ms
+	resp3.WriteEmptyTaggedFields()
+
+	match DecodeApiVersionsResponse(3 as I16, resp3.Bytes()) {
+		.Ok(r) => {
+			t.Assert(r.correlationId == 7 as I32, "v3 cid")
+			t.Assert(r.errorCode == .None, "v3 err")
+			t.Equal(r.apiKeys.Len(), 1)
+			t.Assert(r.apiKeys[0].apiKey == API_FETCH, "v3 apiKey")
+			t.Assert(r.throttleTimeMs == 15 as I32, "v3 throttle")
+		}
+		.Err(e) => t.Fail(e)
+	}
+}
+
+@Test
+fun TestMetadataWireCodecsV1V4V9(t: ^testing.Test) {
+	// Metadata v1
+	_ = match EncodeMetadataRequest(1 as I16, 10 as I32, .Some("c"), MetadataRequest.New(.None, false)) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var m1 = WireWriter.New()
+	ResponseHeader.New(10 as I32).EncodeTo(var m1, 0 as I16)
+	m1.WriteArrayLen(1)
+	m1.WriteI32(0 as I32)
+	m1.WriteString("127.0.0.1")
+	m1.WriteI32(9092 as I32)
+	m1.WriteNullableString(.Some("rack-a"))
+	m1.WriteI32(0 as I32) // controller_id
+	m1.WriteArrayLen(1)
+	m1.WriteI16(0 as I16) // error_code
+	m1.WriteString("events")
+	m1.WriteBool(false)
+	m1.WriteArrayLen(1)
+	m1.WriteI16(0 as I16)
+	m1.WriteI32(0 as I32) // partition
+	m1.WriteI32(0 as I32) // leader
+	m1.WriteArrayLen(1)
+	m1.WriteI32(0 as I32)
+	m1.WriteArrayLen(1)
+	m1.WriteI32(0 as I32)
+
+	match DecodeMetadataResponse(1 as I16, m1.Bytes()) {
+		.Ok(resp) => {
+			t.Equal(resp.brokers.Len(), 1)
+			t.Equal(resp.brokers[0].host, "127.0.0.1")
+			t.Equal(resp.topics.Len(), 1)
+			t.Equal(resp.topics[0].name, "events")
+			t.Equal(resp.topics[0].partitions.Len(), 1)
+		}
+		.Err(e) => t.Fail("Metadata v1 decode failed: " + e)
+	}
+
+	// Metadata v9 (flexible ResponseHeader v1 + compact arrays + tagged fields)
+	_ = match EncodeMetadataRequest(9 as I16, 11 as I32, .Some("c"), MetadataRequest.New(.Some(["orders"]), true)) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	var m9 = WireWriter.New()
+	ResponseHeader.New(11 as I32).EncodeTo(var m9, 1 as I16)
+	m9.WriteI32(5 as I32) // throttle_time_ms
+	m9.WriteCompactArrayLen(1)
+	m9.WriteI32(1 as I32)
+	m9.WriteCompactString("broker-1")
+	m9.WriteI32(19092 as I32)
+	m9.WriteCompactNullableString(.None)
+	m9.WriteEmptyTaggedFields()
+	m9.WriteCompactNullableString(.Some("cluster-xyz"))
+	m9.WriteI32(1 as I32) // controller_id
+	m9.WriteCompactArrayLen(1)
+	m9.WriteI16(0 as I16)
+	m9.WriteCompactString("orders")
+	m9.WriteBool(false)
+	m9.WriteCompactArrayLen(1)
+	m9.WriteI16(0 as I16)
+	m9.WriteI32(0 as I32) // partition
+	m9.WriteI32(1 as I32) // leader
+	m9.WriteI32(4 as I32) // leader_epoch (v7+)
+	m9.WriteCompactArrayLen(1)
+	m9.WriteI32(1 as I32) // replicas
+	m9.WriteCompactArrayLen(1)
+	m9.WriteI32(1 as I32) // isr
+	m9.WriteCompactArrayLen(0) // offline_replicas (v5+)
+	m9.WriteEmptyTaggedFields()
+	m9.WriteI32(-2147483648 as I32) // topic_authorized_operations
+	m9.WriteEmptyTaggedFields()
+	m9.WriteI32(-2147483648 as I32) // cluster_authorized_operations
+	m9.WriteEmptyTaggedFields()
+
+	match DecodeMetadataResponse(9 as I16, m9.Bytes()) {
+		.Ok(resp) => {
+			t.Assert(resp.correlationId == 11 as I32, "v9 cid")
+			t.Assert(resp.throttleTimeMs == 5 as I32, "v9 throttle")
+			match resp.clusterId {
+				.Some(c) => t.Equal(c, "cluster-xyz")
+				.None => t.Fail("expected clusterId")
+			}
+			t.Equal(resp.brokers.Len(), 1)
+			t.Equal(resp.brokers[0].host, "broker-1")
+			t.Assert(resp.brokers[0].port == 19092 as I32, "v9 port")
+			match resp.FindTopic("orders") {
+				.Some(tm) => {
+					t.Equal(tm.partitions.Len(), 1)
+					t.Assert(tm.partitions[0].leaderEpoch == 4 as I32, "v9 leaderEpoch")
+				}
+				.None => t.Fail("orders topic not found")
+			}
+		}
+		.Err(e) => t.Fail("Metadata v9 decode failed: " + e)
+	}
+}
+
+@Test
+fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
+	// Produce v5 request & response
+	let batch = RecordBatch.FromRecords([Record.FromStrings("k1", "v1").WithHeader("h1", "hv1")], 1710000000000)
+	let batchBytes = batch.Encode()
+	let pReq = ProduceRequest{
+		transactionalId: .None
+		acks: ACKS_LEADER
+		timeoutMs: 5000 as I32
+		topicData: [ProduceTopicData{
+		name: "demo"
+		partitions: [ProducePartitionData{ index: 0 as I32; records: batchBytes }]
+	}]
+	}
+	match EncodeProduceRequest(5 as I16, 20 as I32, .Some("p"), pReq) {
+		.Ok(frame) => t.Assert(frame.Len() > batchBytes.Len(), "produce frame size")
+		.Err(e) => t.Fail(e)
+	}
+
+	var pRespW = WireWriter.New()
+	ResponseHeader.New(20 as I32).EncodeTo(var pRespW, 0 as I16)
+	pRespW.WriteArrayLen(1)
+	pRespW.WriteString("demo")
+	pRespW.WriteArrayLen(1)
+	pRespW.WriteI32(0 as I32)
+	pRespW.WriteI16(0 as I16)
+	pRespW.WriteI64(42) // baseOffset
+	pRespW.WriteI64(-1) // logAppendTimeMs
+	pRespW.WriteI64(0) // logStartOffset (v5+)
+	pRespW.WriteI32(0 as I32) // throttleMs
+
+	match DecodeProduceResponse(5 as I16, pRespW.Bytes()) {
+		.Ok(r) => {
+			t.Equal(r.responses.Len(), 1)
+			t.Equal(r.responses[0].partitions[0].baseOffset, 42)
+			t.Equal(r.responses[0].partitions[0].logStartOffset, 0)
+		}
+		.Err(e) => t.Fail("Produce v5 decode failed: " + e)
+	}
+
+	// Fetch v11 request & response with RecordBatch v2
+	let fReq = FetchRequest.Single("demo", 0 as I32, 42, 250 as I32, 1 as I32, 65536 as I32)
+	match EncodeFetchRequest(11 as I16, 21 as I32, .Some("c"), fReq) {
+		.Ok(frame) => t.Assert(frame.Len() > 30, "fetch v11 frame")
+		.Err(e) => t.Fail(e)
+	}
+
+	let storedBatch = RecordBatch{
+		baseOffset: 42
+		partitionLeaderEpoch: 1 as I32
+		magic: RECORD_BATCH_MAGIC_V2
+		crc: 0 as U32
+		attributes: COMPRESSION_NONE
+		lastOffsetDelta: 0 as I32
+		baseTimestamp: 1710000000000
+		maxTimestamp: 1710000000000
+		producerId: -1
+		producerEpoch: -1 as I16
+		baseSequence: -1 as I32
+		records: [Record.FromStrings("k1", "v1").WithOffset(42).WithTimestamp(1710000000000).WithHeader("h1", "hv1")]
+	}
+
+	var fRespW = WireWriter.New()
+	ResponseHeader.New(21 as I32).EncodeTo(var fRespW, 0 as I16)
+	fRespW.WriteI32(0 as I32) // throttle_time_ms
+	fRespW.WriteI16(0 as I16) // error_code (v7+)
+	fRespW.WriteI32(0 as I32) // session_id (v7+)
+	fRespW.WriteArrayLen(1)
+	fRespW.WriteString("demo")
+	fRespW.WriteArrayLen(1)
+	fRespW.WriteI32(0 as I32) // partition_index
+	fRespW.WriteI16(0 as I16) // error_code
+	fRespW.WriteI64(43) // high_watermark
+	fRespW.WriteI64(43) // last_stable_offset
+	fRespW.WriteI64(0) // log_start_offset (v5+)
+	fRespW.WriteArrayLen(0) // aborted_transactions
+	fRespW.WriteI32(-1 as I32) // preferred_read_replica (v11+)
+	fRespW.WriteNullableBytes(.Some(storedBatch.Encode()))
+
+	match DecodeFetchResponse(11 as I16, fRespW.Bytes()) {
+		.Ok(r) => {
+			t.Assert(r.errorCode == .None, "fetch top error")
+			t.Equal(r.responses.Len(), 1)
+			let part = r.responses[0].partitions[0]
+			t.Equal(part.highWatermark, 43)
+			t.Equal(part.records.Len(), 1)
+			t.Equal(part.records[0].offset, 42)
+			match part.records[0].ValueString() {
+				.Some(v) => t.Equal(v, "v1")
+				.None => t.Fail("fetched value missing")
+			}
+		}
+		.Err(e) => t.Fail("Fetch v11 decode failed: " + e)
+	}
+
+	// ListOffsets v4
+	let loReq = ListOffsetsRequest{
+		replicaId: -1 as I32
+		isolationLevel: ISOLATION_READ_UNCOMMITTED
+		topics: [ListOffsetTopicRequest{
+		name: "demo"
+		partitions: [ListOffsetPartitionRequest{
+		partitionIndex: 0 as I32
+		currentLeaderEpoch: -1 as I32
+		timestamp: OFFSET_LATEST
+	}]
+	}]
+	}
+	match EncodeListOffsetsRequest(4 as I16, 22 as I32, .Some("c"), loReq) {
+		.Ok(frame) => t.Assert(frame.Len() > 20, "listOffsets frame")
+		.Err(e) => t.Fail(e)
+	}
+	var loRespW = WireWriter.New()
+	ResponseHeader.New(22 as I32).EncodeTo(var loRespW, 0 as I16)
+	loRespW.WriteI32(0 as I32) // throttle
+	loRespW.WriteArrayLen(1)
+	loRespW.WriteString("demo")
+	loRespW.WriteArrayLen(1)
+	loRespW.WriteI32(0 as I32)
+	loRespW.WriteI16(0 as I16)
+	loRespW.WriteI64(-1) // timestamp
+	loRespW.WriteI64(43) // offset
+	loRespW.WriteI32(2 as I32) // leaderEpoch (v4+)
+	match DecodeListOffsetsResponse(4 as I16, loRespW.Bytes()) {
+		.Ok(r) => {
+			let p = r.topics[0].partitions[0]
+			t.Equal(p.offset, 43)
+			t.Assert(p.leaderEpoch == 2 as I32, "leaderEpoch mismatch")
+		}
+		.Err(e) => t.Fail("ListOffsets v4 decode failed: " + e)
+	}
+
+	// CreateTopics v3 & DeleteTopics v3
+	let ctReq = CreateTopicsRequest{
+		topics: [CreatableTopic.New("new-topic", 3 as I32, 1 as I16)]
+		timeoutMs: 5000 as I32
+		validateOnly: false
+	}
+	match EncodeCreateTopicsRequest(3 as I16, 23 as I32, .Some("adm"), ctReq) {
+		.Ok(f) => t.Assert(f.Len() > 20, "CreateTopics frame")
+		.Err(e) => t.Fail(e)
+	}
+	var ctRespW = WireWriter.New()
+	ResponseHeader.New(23 as I32).EncodeTo(var ctRespW, 0 as I16)
+	ctRespW.WriteI32(0 as I32)
+	ctRespW.WriteArrayLen(1)
+	ctRespW.WriteString("new-topic")
+	ctRespW.WriteI16(36 as I16) // TopicAlreadyExists
+	ctRespW.WriteNullableString(.Some("Topic already exists"))
+	match DecodeCreateTopicsResponse(3 as I16, ctRespW.Bytes()) {
+		.Ok(r) => {
+			t.Assert(r.topics[0].errorCode == .TopicAlreadyExists, "expected TopicAlreadyExists")
+		}
+		.Err(e) => t.Fail(e)
+	}
+
+	let dtReq = DeleteTopicsRequest{ topicNames: ["new-topic"]; timeoutMs: 5000 as I32 }
+	match EncodeDeleteTopicsRequest(3 as I16, 24 as I32, .Some("adm"), dtReq) {
+		.Ok(f) => t.Assert(f.Len() > 15, "DeleteTopics frame")
+		.Err(e) => t.Fail(e)
+	}
+	var dtRespW = WireWriter.New()
+	ResponseHeader.New(24 as I32).EncodeTo(var dtRespW, 0 as I16)
+	dtRespW.WriteI32(0 as I32)
+	dtRespW.WriteArrayLen(1)
+	dtRespW.WriteString("new-topic")
+	dtRespW.WriteI16(0 as I16)
+	match DecodeDeleteTopicsResponse(3 as I16, dtRespW.Bytes()) {
+		.Ok(r) => t.Assert(r.responses[0].errorCode == .None, "DeleteTopics ok")
+		.Err(e) => t.Fail(e)
+	}
+
+	// FindCoordinator v2, OffsetCommit v3 & v7, OffsetFetch v3 & v5
+	match EncodeFindCoordinatorRequest(2 as I16, 25 as I32, .Some("g"), FindCoordinatorRequest{ key: "grp-1"; keyType: COORDINATOR_TYPE_GROUP }) {
+		.Ok(f) => t.Assert(f.Len() > 12, "FindCoordinator frame")
+		.Err(e) => t.Fail(e)
+	}
+	var fcRespW = WireWriter.New()
+	ResponseHeader.New(25 as I32).EncodeTo(var fcRespW, 0 as I16)
+	fcRespW.WriteI32(0 as I32)
+	fcRespW.WriteI16(0 as I16)
+	fcRespW.WriteNullableString(.None)
+	fcRespW.WriteI32(1 as I32)
+	fcRespW.WriteString("127.0.0.1")
+	fcRespW.WriteI32(9092 as I32)
+	match DecodeFindCoordinatorResponse(2 as I16, fcRespW.Bytes()) {
+		.Ok(r) => {
+			t.Assert(r.errorCode == .None, "FindCoordinator ok")
+			t.Equal(r.host, "127.0.0.1")
+			t.Assert(r.port == 9092 as I32, "FindCoordinator port")
+		}
+		.Err(e) => t.Fail(e)
+	}
+
+	let ocReq = OffsetCommitRequest{
+		groupId: "grp-1"
+		generationId: -1 as I32
+		memberId: ""
+		groupInstanceId: .None
+		retentionTimeMs: -1
+		topics: [OffsetCommitTopicRequest{
+		name: "demo"
+		partitions: [OffsetCommitPartitionRequest{
+		partitionIndex: 0 as I32
+		committedOffset: 43
+		committedLeaderEpoch: -1 as I32
+		committedMetadata: .Some("checkpoint")
+	}]
+	}]
+	}
+	match EncodeOffsetCommitRequest(3 as I16, 26 as I32, .Some("g"), ocReq) {
+		.Ok(f) => t.Assert(f.Len() > 25, "OffsetCommit v3 frame")
+		.Err(e) => t.Fail(e)
+	}
+	match EncodeOffsetCommitRequest(7 as I16, 27 as I32, .Some("g"), ocReq) {
+		.Ok(f) => t.Assert(f.Len() > 25, "OffsetCommit v7 frame")
+		.Err(e) => t.Fail(e)
+	}
+	var ocRespW = WireWriter.New()
+	ResponseHeader.New(26 as I32).EncodeTo(var ocRespW, 0 as I16)
+	ocRespW.WriteI32(0 as I32)
+	ocRespW.WriteArrayLen(1)
+	ocRespW.WriteString("demo")
+	ocRespW.WriteArrayLen(1)
+	ocRespW.WriteI32(0 as I32)
+	ocRespW.WriteI16(0 as I16)
+	match DecodeOffsetCommitResponse(3 as I16, ocRespW.Bytes()) {
+		.Ok(r) => t.Assert(r.topics[0].partitions[0].errorCode == .None, "OffsetCommit ok")
+		.Err(e) => t.Fail(e)
+	}
+
+	let ofReq = OffsetFetchRequest{
+		groupId: "grp-1"
+		topics: .Some([OffsetFetchTopicRequest{ name: "demo"; partitionIndexes: [0 as I32] }])
+	}
+	match EncodeOffsetFetchRequest(5 as I16, 28 as I32, .Some("g"), ofReq) {
+		.Ok(f) => t.Assert(f.Len() > 20, "OffsetFetch v5 frame")
+		.Err(e) => t.Fail(e)
+	}
+	var ofRespW = WireWriter.New()
+	ResponseHeader.New(28 as I32).EncodeTo(var ofRespW, 0 as I16)
+	ofRespW.WriteI32(0 as I32)
+	ofRespW.WriteArrayLen(1)
+	ofRespW.WriteString("demo")
+	ofRespW.WriteArrayLen(1)
+	ofRespW.WriteI32(0 as I32)
+	ofRespW.WriteI64(43)
+	ofRespW.WriteI32(2 as I32) // leaderEpoch (v5+)
+	ofRespW.WriteNullableString(.Some("checkpoint"))
+	ofRespW.WriteI16(0 as I16)
+	ofRespW.WriteI16(0 as I16) // top-level errorCode
+	match DecodeOffsetFetchResponse(5 as I16, ofRespW.Bytes()) {
+		.Ok(r) => {
+			t.Assert(r.errorCode == .None, "OffsetFetch top ok")
+			let p = r.topics[0].partitions[0]
+			t.Equal(p.committedOffset, 43)
+			t.Assert(p.committedLeaderEpoch == 2 as I32, "OffsetFetch epoch")
+			match p.metadata {
+				.Some(m) => t.Equal(m, "checkpoint")
+				.None => t.Fail("expected metadata")
+			}
+		}
+		.Err(e) => t.Fail(e)
+	}
+}

@@ -1,0 +1,793 @@
+//! Low-level Apache Kafka binary wire protocol primitives, varint/ZigZag codecs,
+//! compact/nullable string/bytes/array codecs, tagged fields (KIP-482),
+//! length-prefixed framing, and RequestHeader/ResponseHeader codecs.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+import std.strings
+
+// --- Byte / String Conversion Utilities ---
+
+/// Converts a UTF-8 `String` into a `List[U8]` of its raw bytes.
+pub fun StringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < s.Len() {
+		out.Push(s.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+/// Converts a `List[U8]` into a `String` containing the exact raw bytes.
+pub fun BytesToString(bytes: List[U8]) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		sb.AppendByte(bytes[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Returns `true` if `a` and `b` have identical length and byte contents.
+pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+/// Returns a newly allocated slice of `buf[start..end]`, clamped to bounds.
+pub fun SliceBytes(buf: List[U8], start: I64, end: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i = if start < 0 { 0 } else { start }
+	let limit = if end > buf.Len() { buf.Len() } else { end }
+	for i < limit {
+		out.Push(buf[i])
+		i += 1
+	}
+	out
+}
+
+// --- ZigZag Helpers (Overflow-Free Across Full I32 / I64 Ranges) ---
+
+/// ZigZag-encodes a signed 32-bit integer into an unsigned 32-bit integer.
+pub fun ZigZagEncode32(v: I32) -> U32 {
+	if v >= 0 as I32 {
+		v as U32 << 1
+	} else {
+		let mag = -(v + 1 as I32) as U32
+		mag << 1 | 1 as U32
+	}
+}
+
+/// ZigZag-decodes an unsigned 32-bit integer back into a signed 32-bit integer.
+pub fun ZigZagDecode32(u: U32) -> I32 {
+	let mag = (u >> 1) as I32
+	if u & 1 as U32 == 0 as U32 {
+		mag
+	} else {
+		-mag - 1 as I32
+	}
+}
+
+/// ZigZag-encodes a signed 64-bit integer into an unsigned 64-bit integer.
+pub fun ZigZagEncode64(v: I64) -> U64 {
+	if v >= 0 {
+		v as U64 << 1
+	} else {
+		let mag = -(v + 1) as U64
+		mag << 1 | 1 as U64
+	}
+}
+
+/// ZigZag-decodes an unsigned 64-bit integer back into a signed 64-bit integer.
+pub fun ZigZagDecode64(u: U64) -> I64 {
+	let mag = (u >> 1) as I64
+	if u & 1 as U64 == 0 as U64 {
+		mag
+	} else {
+		-mag - 1
+	}
+}
+
+// --- Tagged Fields (KIP-482 Flexible Versions) ---
+
+/// A single Kafka KIP-482 tagged field (`tag`, raw `data`).
+pub struct TaggedField {
+	pub tag: U32
+	pub data: List[U8]
+}
+
+def TaggedField {
+	/// Constructs a new `TaggedField`.
+	pub fun New(tag: U32, data: List[U8]) -> TaggedField {
+		TaggedField{ tag: tag; data: data }
+	}
+}
+
+// --- WireWriter ---
+
+/// Big-endian binary encoder for Apache Kafka wire protocol frames.
+pub struct WireWriter {
+	pub buf: List[U8]
+}
+
+def WireWriter {
+	/// Creates a new empty `WireWriter`.
+	pub fun New() -> WireWriter {
+		let buf: List[U8] = []
+		WireWriter{ buf: buf }
+	}
+
+	/// Returns the current number of bytes written.
+
+	pub fun Len(self) -> I64 {
+		self.buf.Len()
+	}
+
+	/// Returns the underlying encoded bytes.
+
+	pub fun Bytes(self) -> List[U8] {
+		self.buf
+	}
+
+	/// Appends a single raw byte.
+
+	pub fun WriteU8(var self, v: U8) {
+		self.buf.Push(v)
+	}
+
+	/// Appends a Kafka `BOOLEAN` (`0` or `1`).
+
+	pub fun WriteBool(var self, v: Bool) {
+		self.buf.Push(if v { 1 as U8 } else { 0 as U8 })
+	}
+
+	/// Appends a Kafka `INT8`.
+
+	pub fun WriteI8(var self, v: I8) {
+		self.buf.Push(v as U8)
+	}
+
+	/// Appends a big-endian Kafka `INT16`.
+
+	pub fun WriteI16(var self, v: I16) {
+		let u = v as U16 as U32
+		self.buf.Push((u >> 8 & 0xFF as U32) as U8)
+		self.buf.Push((u & 0xFF as U32) as U8)
+	}
+
+	/// Appends a big-endian Kafka `INT32`.
+
+	pub fun WriteI32(var self, v: I32) {
+		self.WriteU32(v as U32)
+	}
+
+	/// Appends a big-endian Kafka `UINT32`.
+
+	pub fun WriteU32(var self, u: U32) {
+		self.buf.Push((u >> 24 & 0xFF as U32) as U8)
+		self.buf.Push((u >> 16 & 0xFF as U32) as U8)
+		self.buf.Push((u >> 8 & 0xFF as U32) as U8)
+		self.buf.Push((u & 0xFF as U32) as U8)
+	}
+
+	/// Overwrites a big-endian `INT32` at an existing byte offset `off`.
+
+	pub fun PutI32At(var self, off: I64, v: I32) {
+		self.PutU32At(off, v as U32)
+	}
+
+	/// Overwrites a big-endian `UINT32` at an existing byte offset `off`.
+
+	pub fun PutU32At(var self, off: I64, u: U32) {
+		self.buf[off] = (u >> 24 & 0xFF as U32) as U8
+		self.buf[off + 1] = (u >> 16 & 0xFF as U32) as U8
+		self.buf[off + 2] = (u >> 8 & 0xFF as U32) as U8
+		self.buf[off + 3] = (u & 0xFF as U32) as U8
+	}
+
+	/// Appends a big-endian Kafka `INT64`.
+
+	pub fun WriteI64(var self, v: I64) {
+		let u = v as U64
+		self.buf.Push((u >> 56 & 0xFF as U64) as U8)
+		self.buf.Push((u >> 48 & 0xFF as U64) as U8)
+		self.buf.Push((u >> 40 & 0xFF as U64) as U8)
+		self.buf.Push((u >> 32 & 0xFF as U64) as U8)
+		self.buf.Push((u >> 24 & 0xFF as U64) as U8)
+		self.buf.Push((u >> 16 & 0xFF as U64) as U8)
+		self.buf.Push((u >> 8 & 0xFF as U64) as U8)
+		self.buf.Push((u & 0xFF as U64) as U8)
+	}
+
+	/// Appends raw bytes without any length prefix.
+
+	pub fun WriteRawBytes(var self, src: List[U8]) {
+		var i: I64 = 0
+		for i < src.Len() {
+			self.buf.Push(src[i])
+			i += 1
+		}
+	}
+
+	/// Appends raw UTF-8 string bytes without any length prefix.
+
+	pub fun WriteRawString(var self, s: String) {
+		var i: I64 = 0
+		for i < s.Len() {
+			self.buf.Push(s.ByteAt(i))
+			i += 1
+		}
+	}
+
+	/// Appends an unsigned 32-bit base-128 varint (`UNSIGNED_VARINT`).
+
+	pub fun WriteUvarint32(var self, value: U32) {
+		var v = value
+		for v & 0xFFFFFF80 as U32 != 0 as U32 {
+			self.buf.Push((v & 0x7F as U32 | 0x80 as U32) as U8)
+			v = v >> 7
+		}
+		self.buf.Push((v & 0x7F as U32) as U8)
+	}
+
+	/// Appends an unsigned 64-bit base-128 varint.
+
+	pub fun WriteUvarint64(var self, value: U64) {
+		var v = value
+		for v >= 0x80 as U64 {
+			self.buf.Push((v & 0x7F as U64 | 0x80 as U64) as U8)
+			v = v >> 7
+		}
+		self.buf.Push((v & 0x7F as U64) as U8)
+	}
+
+	/// Appends a signed ZigZag-encoded 32-bit varint (`VARINT`).
+
+	pub fun WriteVarint(var self, value: I32) {
+		self.WriteUvarint32(ZigZagEncode32(value))
+	}
+
+	/// Appends a signed ZigZag-encoded 64-bit varint (`VARLONG`).
+
+	pub fun WriteVarlong(var self, value: I64) {
+		self.WriteUvarint64(ZigZagEncode64(value))
+	}
+
+	/// Appends a non-nullable Kafka `STRING` (`INT16` length + UTF-8 bytes).
+
+	pub fun WriteString(var self, s: String) {
+		self.WriteI16(s.Len() as I16)
+		self.WriteRawString(s)
+	}
+
+	/// Appends a Kafka `NULLABLE_STRING` (`INT16` `-1` for `.None`, else length + bytes).
+
+	pub fun WriteNullableString(var self, s: ?String) {
+		match s {
+			.Some(v) => {
+				self.WriteI16(v.Len() as I16)
+				self.WriteRawString(v)
+			}
+			.None => self.WriteI16(-1 as I16)
+		}
+	}
+
+	/// Appends a KIP-482 `COMPACT_STRING` (`UVARINT(len + 1)` + UTF-8 bytes).
+
+	pub fun WriteCompactString(var self, s: String) {
+		self.WriteUvarint32((s.Len() + 1) as U32)
+		self.WriteRawString(s)
+	}
+
+	/// Appends a KIP-482 `COMPACT_NULLABLE_STRING` (`UVARINT(0)` for `.None`, else `UVARINT(len + 1)` + bytes).
+
+	pub fun WriteCompactNullableString(var self, s: ?String) {
+		match s {
+			.Some(v) => {
+				self.WriteUvarint32((v.Len() + 1) as U32)
+				self.WriteRawString(v)
+			}
+			.None => self.WriteUvarint32(0 as U32)
+		}
+	}
+
+	/// Appends a non-nullable Kafka `BYTES` (`INT32` length + raw bytes).
+
+	pub fun WriteBytes(var self, data: List[U8]) {
+		self.WriteI32(data.Len() as I32)
+		self.WriteRawBytes(data)
+	}
+
+	/// Appends a Kafka `NULLABLE_BYTES` (`INT32` `-1` for `.None`, else length + bytes).
+
+	pub fun WriteNullableBytes(var self, data: ?List[U8]) {
+		match data {
+			.Some(bs) => {
+				self.WriteI32(bs.Len() as I32)
+				self.WriteRawBytes(bs)
+			}
+			.None => self.WriteI32(-1 as I32)
+		}
+	}
+
+	/// Appends a KIP-482 `COMPACT_BYTES` (`UVARINT(len + 1)` + raw bytes).
+
+	pub fun WriteCompactBytes(var self, data: List[U8]) {
+		self.WriteUvarint32((data.Len() + 1) as U32)
+		self.WriteRawBytes(data)
+	}
+
+	/// Appends a KIP-482 `COMPACT_NULLABLE_BYTES` (`UVARINT(0)` for `.None`, else `UVARINT(len + 1)` + bytes).
+
+	pub fun WriteCompactNullableBytes(var self, data: ?List[U8]) {
+		match data {
+			.Some(bs) => {
+				self.WriteUvarint32((bs.Len() + 1) as U32)
+				self.WriteRawBytes(bs)
+			}
+			.None => self.WriteUvarint32(0 as U32)
+		}
+	}
+
+	/// Appends a non-flexible array length (`INT32`). Pass `-1` for a null array.
+
+	pub fun WriteArrayLen(var self, len: I64) {
+		self.WriteI32(len as I32)
+	}
+
+	/// Appends a KIP-482 compact array length (`UVARINT(0)` for null `len < 0`, else `UVARINT(len + 1)`).
+
+	pub fun WriteCompactArrayLen(var self, len: I64) {
+		if len < 0 {
+			self.WriteUvarint32(0 as U32)
+		} else {
+			self.WriteUvarint32((len + 1) as U32)
+		}
+	}
+
+	/// Appends an empty KIP-482 `TAG_BUFFER` (`0x00`).
+
+	pub fun WriteEmptyTaggedFields(var self) {
+		self.buf.Push(0 as U8)
+	}
+
+	/// Appends a KIP-482 `TAG_BUFFER` containing `fields`.
+
+	pub fun WriteTaggedFields(var self, fields: List[TaggedField]) {
+		self.WriteUvarint32(fields.Len() as U32)
+		var i: I64 = 0
+		for i < fields.Len() {
+			let f = fields[i]
+			self.WriteUvarint32(f.tag)
+			self.WriteUvarint32(f.data.Len() as U32)
+			self.WriteRawBytes(f.data)
+			i += 1
+		}
+	}
+}
+
+// --- WireReader ---
+
+/// Bounds-checked big-endian binary decoder for Apache Kafka wire protocol frames.
+pub struct WireReader {
+	buf: List[U8]
+	pub pos: I64
+	end: I64
+}
+
+def WireReader {
+	/// Creates a `WireReader` over all bytes in `buf`.
+	pub fun New(buf: List[U8]) -> WireReader {
+		WireReader{ buf: buf; pos: 0; end: buf.Len() }
+	}
+
+	/// Creates a `WireReader` over `buf[start..end]`.
+
+	pub fun FromRange(buf: List[U8], start: I64, end: I64) -> WireReader {
+		let s = if start < 0 { 0 } else { start }
+		let e = if end > buf.Len() { buf.Len() } else { end }
+		WireReader{ buf: buf; pos: s; end: e }
+	}
+
+	/// Returns the number of unread bytes remaining.
+
+	pub fun Remaining(self) -> I64 {
+		self.end - self.pos
+	}
+
+	/// Ensures at least `n` bytes remain unread.
+
+	fun Ensure(self, n: I64) -> Unit ! String {
+		if n < 0 || self.pos + n > self.end {
+			return .Err("kafka wire: unexpected end of buffer (need " + I64ToString(n) + " bytes, have " + I64ToString(self.Remaining()) + ")")
+		}
+		.Ok(.())
+	}
+
+	/// Reads a single raw byte (`U8`).
+
+	pub fun ReadU8(var self) -> U8 ! String {
+		try self.Ensure(1)
+		let b = self.buf[self.pos]
+		self.pos += 1
+		.Ok(b)
+	}
+
+	/// Reads a Kafka `BOOLEAN`.
+
+	pub fun ReadBool(var self) -> Bool ! String {
+		let b = try self.ReadU8()
+		.Ok(b != 0 as U8)
+	}
+
+	/// Reads a Kafka `INT8`.
+
+	pub fun ReadI8(var self) -> I8 ! String {
+		let b = try self.ReadU8()
+		.Ok(b as I8)
+	}
+
+	/// Reads a big-endian Kafka `INT16`.
+
+	pub fun ReadI16(var self) -> I16 ! String {
+		try self.Ensure(2)
+		let b0 = self.buf[self.pos] as U32
+		let b1 = self.buf[self.pos + 1] as U32
+		self.pos += 2
+		.Ok((b0 << 8 | b1) as U16 as I16)
+	}
+
+	/// Reads a big-endian Kafka `UINT32`.
+
+	pub fun ReadU32(var self) -> U32 ! String {
+		try self.Ensure(4)
+		let b0 = self.buf[self.pos] as U32
+		let b1 = self.buf[self.pos + 1] as U32
+		let b2 = self.buf[self.pos + 2] as U32
+		let b3 = self.buf[self.pos + 3] as U32
+		self.pos += 4
+		.Ok(b0 << 24 | b1 << 16 | b2 << 8 | b3)
+	}
+
+	/// Reads a big-endian Kafka `INT32`.
+
+	pub fun ReadI32(var self) -> I32 ! String {
+		let u = try self.ReadU32()
+		.Ok(u as I32)
+	}
+
+	/// Reads a big-endian Kafka `INT64`.
+
+	pub fun ReadI64(var self) -> I64 ! String {
+		try self.Ensure(8)
+		let b0 = self.buf[self.pos] as U64
+		let b1 = self.buf[self.pos + 1] as U64
+		let b2 = self.buf[self.pos + 2] as U64
+		let b3 = self.buf[self.pos + 3] as U64
+		let b4 = self.buf[self.pos + 4] as U64
+		let b5 = self.buf[self.pos + 5] as U64
+		let b6 = self.buf[self.pos + 6] as U64
+		let b7 = self.buf[self.pos + 7] as U64
+		self.pos += 8
+		let u = b0 << 56 | b1 << 48 | b2 << 40 | b3 << 32 | b4 << 24 | b5 << 16 | b6 << 8 | b7
+		.Ok(u as I64)
+	}
+
+	/// Reads exactly `n` raw bytes.
+
+	pub fun ReadRawBytes(var self, n: I64) -> List[U8] ! String {
+		if n < 0 { return .Err("kafka wire: negative byte count " + I64ToString(n)) }
+		try self.Ensure(n)
+		let out = SliceBytes(self.buf, self.pos, self.pos + n)
+		self.pos += n
+		.Ok(out)
+	}
+
+	/// Reads exactly `n` raw UTF-8 bytes as a `String`.
+
+	pub fun ReadRawString(var self, n: I64) -> String ! String {
+		if n < 0 { return .Err("kafka wire: negative string length " + I64ToString(n)) }
+		try self.Ensure(n)
+		let sb = StringBuilder.New()
+		var i = self.pos
+		let limit = self.pos + n
+		for i < limit {
+			sb.AppendByte(self.buf[i])
+			i += 1
+		}
+		self.pos = limit
+		.Ok(sb.Build())
+	}
+
+	/// Reads an unsigned 32-bit base-128 varint (`UNSIGNED_VARINT`).
+
+	pub fun ReadUvarint32(var self) -> U32 ! String {
+		var result: U32 = 0 as U32
+		var shift: I64 = 0
+		for {
+			let b = try self.ReadU8()
+			if shift == 28 && b & 0xF0 as U8 != 0 as U8 {
+				return .Err("kafka wire: uvarint32 overflow")
+			}
+			let low = (b & 0x7F as U8) as U32
+			result = result | low << shift as U32
+			if b & 0x80 as U8 == 0 as U8 { return .Ok(result) }
+			shift += 7
+			if shift > 28 { return .Err("kafka wire: uvarint32 exceeds 5 bytes") }
+		}
+		.Err("kafka wire: uvarint32 truncated")
+	}
+
+	/// Reads an unsigned 64-bit base-128 varint.
+
+	pub fun ReadUvarint64(var self) -> U64 ! String {
+		var result: U64 = 0 as U64
+		var shift: I64 = 0
+		for {
+			let b = try self.ReadU8()
+			if shift == 63 && b & 0xFE as U8 != 0 as U8 {
+				return .Err("kafka wire: uvarint64 overflow")
+			}
+			let low = (b & 0x7F as U8) as U64
+			result = result | low << shift as U64
+			if b & 0x80 as U8 == 0 as U8 { return .Ok(result) }
+			shift += 7
+			if shift > 63 { return .Err("kafka wire: uvarint64 exceeds 10 bytes") }
+		}
+		.Err("kafka wire: uvarint64 truncated")
+	}
+
+	/// Reads a signed ZigZag-encoded 32-bit varint (`VARINT`).
+
+	pub fun ReadVarint(var self) -> I32 ! String {
+		let u = try self.ReadUvarint32()
+		.Ok(ZigZagDecode32(u))
+	}
+
+	/// Reads a signed ZigZag-encoded 64-bit varint (`VARLONG`).
+
+	pub fun ReadVarlong(var self) -> I64 ! String {
+		let u = try self.ReadUvarint64()
+		.Ok(ZigZagDecode64(u))
+	}
+
+	/// Reads a non-nullable Kafka `STRING` (`INT16` length + UTF-8 bytes).
+
+	pub fun ReadString(var self) -> String ! String {
+		let len = try self.ReadI16() as I64
+		if len < 0 {
+			return .Err("kafka wire: unexpected null length for non-nullable STRING")
+		}
+		self.ReadRawString(len)
+	}
+
+	/// Reads a Kafka `NULLABLE_STRING` (`INT16` `-1` -> `.None`).
+
+	pub fun ReadNullableString(var self) -> ?String ! String {
+		let len = try self.ReadI16() as I64
+		if len < 0 { return .Ok(.None) }
+		let s = try self.ReadRawString(len)
+		.Ok(.Some(s))
+	}
+
+	/// Reads a KIP-482 `COMPACT_STRING` (`UVARINT(len + 1)` + UTF-8 bytes).
+
+	pub fun ReadCompactString(var self) -> String ! String {
+		let rawLen = try self.ReadUvarint32()
+		if rawLen == 0 as U32 {
+			return .Err("kafka wire: unexpected null length for non-nullable COMPACT_STRING")
+		}
+		self.ReadRawString(rawLen as I64 - 1)
+	}
+
+	/// Reads a KIP-482 `COMPACT_NULLABLE_STRING` (`UVARINT(0)` -> `.None`).
+
+	pub fun ReadCompactNullableString(var self) -> ?String ! String {
+		let rawLen = try self.ReadUvarint32()
+		if rawLen == 0 as U32 { return .Ok(.None) }
+		let s = try self.ReadRawString(rawLen as I64 - 1)
+		.Ok(.Some(s))
+	}
+
+	/// Reads a non-nullable Kafka `BYTES` (`INT32` length + raw bytes).
+
+	pub fun ReadBytes(var self) -> List[U8] ! String {
+		let len = try self.ReadI32() as I64
+		if len < 0 {
+			return .Err("kafka wire: unexpected null length for non-nullable BYTES")
+		}
+		self.ReadRawBytes(len)
+	}
+
+	/// Reads a Kafka `NULLABLE_BYTES` (`INT32` `-1` -> `.None`).
+
+	pub fun ReadNullableBytes(var self) -> ?List[U8] ! String {
+		let len = try self.ReadI32() as I64
+		if len < 0 { return .Ok(.None) }
+		let bs = try self.ReadRawBytes(len)
+		.Ok(.Some(bs))
+	}
+
+	/// Reads a KIP-482 `COMPACT_BYTES` (`UVARINT(len + 1)` + raw bytes).
+
+	pub fun ReadCompactBytes(var self) -> List[U8] ! String {
+		let rawLen = try self.ReadUvarint32()
+		if rawLen == 0 as U32 {
+			return .Err("kafka wire: unexpected null length for non-nullable COMPACT_BYTES")
+		}
+		self.ReadRawBytes(rawLen as I64 - 1)
+	}
+
+	/// Reads a KIP-482 `COMPACT_NULLABLE_BYTES` (`UVARINT(0)` -> `.None`).
+
+	pub fun ReadCompactNullableBytes(var self) -> ?List[U8] ! String {
+		let rawLen = try self.ReadUvarint32()
+		if rawLen == 0 as U32 { return .Ok(.None) }
+		let bs = try self.ReadRawBytes(rawLen as I64 - 1)
+		.Ok(.Some(bs))
+	}
+
+	/// Reads a non-flexible array length (`INT32`). Returns `-1` for a null array.
+
+	pub fun ReadArrayLen(var self) -> I64 ! String {
+		let n = try self.ReadI32()
+		.Ok(n as I64)
+	}
+
+	/// Reads a KIP-482 compact array length (`UVARINT(0)` -> `-1` null, else `n - 1`).
+
+	pub fun ReadCompactArrayLen(var self) -> I64 ! String {
+		let raw = try self.ReadUvarint32()
+		if raw == 0 as U32 { return .Ok(-1) }
+		.Ok(raw as I64 - 1)
+	}
+
+	/// Reads a KIP-482 `TAG_BUFFER` and returns all tagged fields.
+
+	pub fun ReadTaggedFields(var self) -> List[TaggedField] ! String {
+		let count = try self.ReadUvarint32() as I64
+		let out: List[TaggedField] = []
+		var i: I64 = 0
+		for i < count {
+			let tag = try self.ReadUvarint32()
+			let size = try self.ReadUvarint32() as I64
+			let data = try self.ReadRawBytes(size)
+			out.Push(TaggedField{ tag: tag; data: data })
+			i += 1
+		}
+		.Ok(out)
+	}
+}
+
+// --- Length-Prefixed Packet Framing ---
+
+/// Wraps a Kafka request/response payload with its 4-byte big-endian size prefix.
+pub fun FrameKafkaPacket(payload: List[U8]) -> List[U8] {
+	var w = WireWriter.New()
+	w.WriteI32(payload.Len() as I32)
+	w.WriteRawBytes(payload)
+	w.Bytes()
+}
+
+/// Attempts to decode one length-prefixed Kafka frame starting at `buf[off..]`.
+///
+/// Returns `.Ok(.None)` if more bytes are needed from the transport,
+/// or `.Ok(.Some(.(payload, bytesConsumed)))` when a complete frame is available.
+pub fun UnframeKafkaPacket(buf: List[U8], off: I64) -> ?struct(List[U8], I64) ! String {
+	let avail = buf.Len() - off
+	if avail < 4 { return .Ok(.None) }
+	var r = WireReader.FromRange(buf, off, off + 4)
+	let frameLen = try r.ReadI32() as I64
+	if frameLen < 0 {
+		return .Err("kafka wire: negative frame size " + I64ToString(frameLen))
+	}
+	if avail < 4 + frameLen { return .Ok(.None) }
+	let payload = SliceBytes(buf, off + 4, off + 4 + frameLen)
+	.Ok(.Some(.(payload, 4 + frameLen)))
+}
+
+// --- RequestHeader v1/v2 & ResponseHeader v0/v1 ---
+
+/// Kafka request header (`v1` for standard APIs, `v2` for KIP-482 flexible APIs).
+///
+/// Note: Per KIP-482, `clientId` in `RequestHeader` v2 remains a `NULLABLE_STRING`
+/// (`INT16` length prefix), followed by `TAG_BUFFER`.
+pub struct RequestHeader {
+	pub apiKey: I16
+	pub apiVersion: I16
+	pub correlationId: I32
+	pub clientId: ?String
+	pub taggedFields: List[TaggedField]
+}
+
+def RequestHeader {
+	/// Constructs a `RequestHeader` with empty tagged fields.
+	pub fun New(apiKey: I16, apiVersion: I16, correlationId: I32, clientId: ?String) -> RequestHeader {
+		let tags: List[TaggedField] = []
+		RequestHeader{
+			apiKey: apiKey
+			apiVersion: apiVersion
+			correlationId: correlationId
+			clientId: clientId
+			taggedFields: tags
+		}
+	}
+
+	/// Encodes this header into `w` using header version `headerVersion` (`1` or `2`).
+
+	pub fun EncodeTo(self, var w: WireWriter, headerVersion: I16) {
+		w.WriteI16(self.apiKey)
+		w.WriteI16(self.apiVersion)
+		w.WriteI32(self.correlationId)
+		if headerVersion >= 1 as I16 {
+			w.WriteNullableString(self.clientId)
+		}
+		if headerVersion >= 2 as I16 {
+			w.WriteTaggedFields(self.taggedFields)
+		}
+	}
+
+	/// Decodes a `RequestHeader` from `r` using header version `headerVersion` (`0`, `1`, or `2`).
+
+	pub fun DecodeFrom(var r: WireReader, headerVersion: I16) -> RequestHeader ! String {
+		let apiKey = try r.ReadI16()
+		let apiVersion = try r.ReadI16()
+		let correlationId = try r.ReadI32()
+		var clientId: ?String = .None
+		if headerVersion >= 1 as I16 {
+			clientId = try r.ReadNullableString()
+		}
+		var tags: List[TaggedField] = []
+		if headerVersion >= 2 as I16 {
+			tags = try r.ReadTaggedFields()
+		}
+		.Ok(RequestHeader{
+			apiKey: apiKey
+			apiVersion: apiVersion
+			correlationId: correlationId
+			clientId: clientId
+			taggedFields: tags
+		})
+	}
+}
+
+/// Kafka response header (`v0` for standard APIs and `ApiVersions`, `v1` for flexible APIs).
+pub struct ResponseHeader {
+	pub correlationId: I32
+	pub taggedFields: List[TaggedField]
+}
+
+def ResponseHeader {
+	/// Constructs a `ResponseHeader` with empty tagged fields.
+	pub fun New(correlationId: I32) -> ResponseHeader {
+		let tags: List[TaggedField] = []
+		ResponseHeader{ correlationId: correlationId; taggedFields: tags }
+	}
+
+	/// Encodes this response header into `w` (`headerVersion`: `0` or `1`).
+
+	pub fun EncodeTo(self, var w: WireWriter, headerVersion: I16) {
+		w.WriteI32(self.correlationId)
+		if headerVersion >= 1 as I16 {
+			w.WriteTaggedFields(self.taggedFields)
+		}
+	}
+
+	/// Decodes a `ResponseHeader` from `r` (`headerVersion`: `0` or `1`).
+
+	pub fun DecodeFrom(var r: WireReader, headerVersion: I16) -> ResponseHeader ! String {
+		let correlationId = try r.ReadI32()
+		var tags: List[TaggedField] = []
+		if headerVersion >= 1 as I16 {
+			tags = try r.ReadTaggedFields()
+		}
+		.Ok(ResponseHeader{ correlationId: correlationId; taggedFields: tags })
+	}
+}

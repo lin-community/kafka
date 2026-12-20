@@ -1,0 +1,485 @@
+//! Apache Kafka RecordBatch v2 (KIP-98, `magic = 2`) encoder and decoder
+//! with CRC32C (Castagnoli) integrity generation and verification.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+/// RecordBatch format magic byte for Kafka v2 (0.11+).
+pub const RECORD_BATCH_MAGIC_V2: I8 = 2 as I8
+
+/// Minimum wire header size for a RecordBatch v2 (`12 + 49 = 61` bytes).
+pub const RECORD_BATCH_HEADER_SIZE: I64 = 61
+
+/// Compression attribute mask (lower 3 bits of `RecordBatch.attributes`).
+pub const COMPRESSION_NONE: I16 = 0 as I16
+pub const COMPRESSION_GZIP: I16 = 1 as I16
+pub const COMPRESSION_SNAPPY: I16 = 2 as I16
+pub const COMPRESSION_LZ4: I16 = 3 as I16
+pub const COMPRESSION_ZSTD: I16 = 4 as I16
+
+/// A single key/value header attached to a Kafka RecordBatch v2 `Record`.
+pub struct RecordHeader {
+	pub key: String
+	pub value: ?List[U8]
+}
+
+def RecordHeader {
+	/// Creates a `RecordHeader` with a raw byte value.
+	pub fun New(key: String, value: ?List[U8]) -> RecordHeader {
+		RecordHeader{ key: key; value: value }
+	}
+
+	/// Creates a `RecordHeader` with a UTF-8 string value.
+
+	pub fun FromString(key: String, value: String) -> RecordHeader {
+		RecordHeader{ key: key; value: .Some(StringToBytes(value)) }
+	}
+
+	/// Decodes the header value as a UTF-8 string, or returns `.None` if null.
+
+	pub fun ValueString(self) -> ?String {
+		match self.value {
+			.Some(bs) => .Some(BytesToString(bs))
+			.None => .None
+		}
+	}
+}
+
+/// A single Kafka record within a RecordBatch v2.
+pub struct Record {
+	pub offset: I64
+	pub timestamp: I64
+	pub attributes: I8
+	pub key: ?List[U8]
+	pub value: ?List[U8]
+	pub headers: List[RecordHeader]
+}
+
+def Record {
+	/// Creates a `Record` from optional raw byte slices and headers.
+	pub fun New(key: ?List[U8], value: ?List[U8], headers: List[RecordHeader]) -> Record {
+		Record{
+			offset: 0
+			timestamp: 0
+			attributes: 0 as I8
+			key: key
+			value: value
+			headers: headers
+		}
+	}
+
+	/// Creates a `Record` from UTF-8 strings (empty key string produces a non-null empty key;
+	/// use `Record.New(.None, ...)` for a null key).
+
+	pub fun FromStrings(key: String, value: String) -> Record {
+		let hdrs: List[RecordHeader] = []
+		Record{
+			offset: 0
+			timestamp: 0
+			attributes: 0 as I8
+			key: .Some(StringToBytes(key))
+			value: .Some(StringToBytes(value))
+			headers: hdrs
+		}
+	}
+
+	/// Creates a `Record` with a null key and UTF-8 string value.
+
+	pub fun FromValueString(value: String) -> Record {
+		let hdrs: List[RecordHeader] = []
+		Record{
+			offset: 0
+			timestamp: 0
+			attributes: 0 as I8
+			key: .None
+			value: .Some(StringToBytes(value))
+			headers: hdrs
+		}
+	}
+
+	/// Returns a copy of this record with an explicit Unix millisecond `timestamp`.
+
+	pub fun WithTimestamp(self, timestampMs: I64) -> Record {
+		Record{
+			offset: self.offset
+			timestamp: timestampMs
+			attributes: self.attributes
+			key: self.key
+			value: self.value
+			headers: self.headers
+		}
+	}
+
+	/// Returns a copy of this record with an explicit `offset`.
+
+	pub fun WithOffset(self, offset: I64) -> Record {
+		Record{
+			offset: offset
+			timestamp: self.timestamp
+			attributes: self.attributes
+			key: self.key
+			value: self.value
+			headers: self.headers
+		}
+	}
+
+	/// Returns a copy of this record with an additional header appended.
+
+	pub fun WithHeader(self, key: String, value: String) -> Record {
+		let nextHeaders: List[RecordHeader] = []
+		var i: I64 = 0
+		for i < self.headers.Len() {
+			nextHeaders.Push(self.headers[i])
+			i += 1
+		}
+		nextHeaders.Push(RecordHeader.FromString(key, value))
+		Record{
+			offset: self.offset
+			timestamp: self.timestamp
+			attributes: self.attributes
+			key: self.key
+			value: self.value
+			headers: nextHeaders
+		}
+	}
+
+	/// Returns the key bytes decoded as UTF-8, or `.None` if the key is null.
+
+	pub fun KeyString(self) -> ?String {
+		match self.key {
+			.Some(bs) => .Some(BytesToString(bs))
+			.None => .None
+		}
+	}
+
+	/// Returns the value bytes decoded as UTF-8, or `.None` if the value is null.
+
+	pub fun ValueString(self) -> ?String {
+		match self.value {
+			.Some(bs) => .Some(BytesToString(bs))
+			.None => .None
+		}
+	}
+}
+
+/// Apache Kafka RecordBatch v2 container (`magic = 2`).
+pub struct RecordBatch {
+	pub baseOffset: I64
+	pub partitionLeaderEpoch: I32
+	pub magic: I8
+	pub crc: U32
+	pub attributes: I16
+	pub lastOffsetDelta: I32
+	pub baseTimestamp: I64
+	pub maxTimestamp: I64
+	pub producerId: I64
+	pub producerEpoch: I16
+	pub baseSequence: I32
+	pub records: List[Record]
+}
+
+def RecordBatch {
+	/// Builds a RecordBatch v2 ready for producing from a list of `records`
+	/// and a fallback `defaultTimestampMs` (used for records whose `timestamp == 0`).
+	pub fun FromRecords(records: List[Record], defaultTimestampMs: I64) -> RecordBatch {
+		var baseTs = defaultTimestampMs
+		var maxTs = defaultTimestampMs
+		let normalized: List[Record] = []
+		var i: I64 = 0
+		for i < records.Len() {
+			let rec = records[i]
+			let ts = if rec.timestamp != 0 { rec.timestamp } else { defaultTimestampMs }
+			if i == 0 {
+				baseTs = ts
+				maxTs = ts
+			} else if ts > maxTs {
+				maxTs = ts
+			}
+			normalized.Push(Record{
+				offset: i
+				timestamp: ts
+				attributes: rec.attributes
+				key: rec.key
+				value: rec.value
+				headers: rec.headers
+			})
+			i += 1
+		}
+		let lastDelta = if normalized.Len() > 0 { (normalized.Len() - 1) as I32 } else { 0 as I32 }
+		RecordBatch{
+			baseOffset: 0
+			partitionLeaderEpoch: 0 as I32
+			magic: RECORD_BATCH_MAGIC_V2
+			crc: 0 as U32
+			attributes: COMPRESSION_NONE
+			lastOffsetDelta: lastDelta
+			baseTimestamp: baseTs
+			maxTimestamp: maxTs
+			producerId: -1
+			producerEpoch: -1 as I16
+			baseSequence: -1 as I32
+			records: normalized
+		}
+	}
+
+	/// Returns the 3-bit compression codec identifier (`0 = none`, `1 = gzip`, `2 = snappy`, `3 = lz4`, `4 = zstd`).
+
+	pub fun CompressionType(self) -> I16 {
+		(self.attributes as I64 & 7) as I16
+	}
+
+	/// Returns `true` if this batch is marked as a transactional control batch (bit 5).
+
+	pub fun IsControlBatch(self) -> Bool {
+		self.attributes as I64 & 32 != 0
+	}
+
+	/// Encodes this `RecordBatch` into canonical Kafka RecordBatch v2 wire bytes,
+	/// automatically computing `batchLength` and the CRC32C checksum.
+
+	pub fun Encode(self) -> List[U8] {
+		var w = WireWriter.New()
+		w.WriteI64(self.baseOffset)
+		let batchLenPos = w.Len()
+		w.WriteI32(0 as I32) // placeholder for batchLength
+		w.WriteI32(self.partitionLeaderEpoch)
+		w.WriteI8(RECORD_BATCH_MAGIC_V2)
+		let crcPos = w.Len()
+		w.WriteU32(0 as U32) // placeholder for CRC32C
+
+		let crcStart = w.Len()
+		w.WriteI16(self.attributes)
+		let lastDelta = if self.records.Len() > 0 && self.lastOffsetDelta == 0 as I32 && self.records.Len() > 1 { (self.records.Len() - 1) as I32 } else { self.lastOffsetDelta }
+		w.WriteI32(lastDelta)
+		w.WriteI64(self.baseTimestamp)
+		w.WriteI64(self.maxTimestamp)
+		w.WriteI64(self.producerId)
+		w.WriteI16(self.producerEpoch)
+		w.WriteI32(self.baseSequence)
+		w.WriteI32(self.records.Len() as I32)
+
+		let hasExplicitOffsets = self.records.Len() > 0 && self.records[0].offset >= self.baseOffset && (self.records.Len() == 1 || self.records[1].offset > self.records[0].offset)
+		var i: I64 = 0
+		for i < self.records.Len() {
+			let rec = self.records[i]
+			var rw = WireWriter.New()
+			rw.WriteI8(rec.attributes)
+			let tsDelta = rec.timestamp - self.baseTimestamp
+			rw.WriteVarlong(tsDelta)
+			let offDelta = if hasExplicitOffsets && rec.offset >= self.baseOffset { (rec.offset - self.baseOffset) as I32 } else { i as I32 }
+			rw.WriteVarint(offDelta)
+
+			match rec.key {
+				.Some(k) => {
+					rw.WriteVarint(k.Len() as I32)
+					rw.WriteRawBytes(k)
+				}
+				.None => rw.WriteVarint(-1 as I32)
+			}
+
+			match rec.value {
+				.Some(v) => {
+					rw.WriteVarint(v.Len() as I32)
+					rw.WriteRawBytes(v)
+				}
+				.None => rw.WriteVarint(-1 as I32)
+			}
+
+			rw.WriteVarint(rec.headers.Len() as I32)
+			var hi: I64 = 0
+			for hi < rec.headers.Len() {
+				let hdr = rec.headers[hi]
+				rw.WriteVarint(hdr.key.Len() as I32)
+				rw.WriteRawString(hdr.key)
+				match hdr.value {
+					.Some(hv) => {
+						rw.WriteVarint(hv.Len() as I32)
+						rw.WriteRawBytes(hv)
+					}
+					.None => rw.WriteVarint(-1 as I32)
+				}
+				hi += 1
+			}
+
+			let recBody = rw.Bytes()
+			w.WriteVarint(recBody.Len() as I32)
+			w.WriteRawBytes(recBody)
+			i += 1
+		}
+
+		let totalLen = w.Len()
+		let batchLen = (totalLen - 12) as I32
+		w.PutI32At(batchLenPos, batchLen)
+
+		let computedCrc = Crc32cRange(w.buf, crcStart, totalLen)
+		w.PutU32At(crcPos, computedCrc)
+		w.Bytes()
+	}
+}
+
+/// Decodes a single RecordBatch v2 starting at `buf[start..]`.
+///
+/// Validates `magic == 2` and verifies the CRC32C checksum over `attributes..batchEnd`.
+/// Returns `.(batch, bytesConsumed)`.
+pub fun DecodeRecordBatchAt(buf: List[U8], start: I64) -> struct(RecordBatch, I64) ! String {
+	if buf.Len() - start < RECORD_BATCH_HEADER_SIZE {
+		return .Err("kafka record batch: buffer too short for RecordBatch v2 header")
+	}
+	var r = WireReader.FromRange(buf, start, buf.Len())
+	let baseOffset = try r.ReadI64()
+	let batchLength = try r.ReadI32() as I64
+	if batchLength < 49 {
+		return .Err("kafka record batch: invalid batchLength " + I64ToString(batchLength))
+	}
+	let totalBatchSize = 12 + batchLength
+	if buf.Len() - start < totalBatchSize {
+		return .Err("kafka record batch: truncated batch (need " + I64ToString(totalBatchSize) + " bytes, have " + I64ToString(buf.Len() - start) + ")")
+	}
+	let batchEnd = start + totalBatchSize
+
+	let partitionLeaderEpoch = try r.ReadI32()
+	let magic = try r.ReadI8()
+	if magic != RECORD_BATCH_MAGIC_V2 {
+		return .Err("kafka record batch: unsupported magic byte " + I64ToString(magic as I64) + " (expected 2)")
+	}
+	let crc = try r.ReadU32()
+
+	// Verify CRC32C from attributes (offset start + 21) through batchEnd.
+	let crcStart = r.pos
+	let expectedCrc = Crc32cRange(buf, crcStart, batchEnd)
+	if crc != expectedCrc {
+		return .Err("kafka record batch: CRC32C mismatch (got " + I64ToString(crc as I64) + ", expected " + I64ToString(expectedCrc as I64) + ")")
+	}
+
+	// Restrict reader to this batch's exact boundary.
+	var br = WireReader.FromRange(buf, crcStart, batchEnd)
+	let attributes = try br.ReadI16()
+	let compression = (attributes as I64 & 7) as I16
+	if compression != COMPRESSION_NONE {
+		return .Err("kafka record batch: unsupported compression codec " + I64ToString(compression as I64) + " (only uncompressed batches are decoded)")
+	}
+
+	let lastOffsetDelta = try br.ReadI32()
+	let baseTimestamp = try br.ReadI64()
+	let maxTimestamp = try br.ReadI64()
+	let producerId = try br.ReadI64()
+	let producerEpoch = try br.ReadI16()
+	let baseSequence = try br.ReadI32()
+	let recordsCount = try br.ReadI32() as I64
+	if recordsCount < 0 {
+		return .Err("kafka record batch: negative recordsCount " + I64ToString(recordsCount))
+	}
+
+	let records: List[Record] = []
+	var i: I64 = 0
+	for i < recordsCount {
+		let recLen = try br.ReadVarint() as I64
+		if recLen < 0 || recLen > br.Remaining() {
+			return .Err("kafka record batch: invalid record length " + I64ToString(recLen))
+		}
+		let recEnd = br.pos + recLen
+		var rr = WireReader.FromRange(buf, br.pos, recEnd)
+
+		let recAttrs = try rr.ReadI8()
+		let tsDelta = try rr.ReadVarlong()
+		let offDelta = try rr.ReadVarint() as I64
+
+		let keyLen = try rr.ReadVarint() as I64
+		var keyOpt: ?List[U8] = .None
+		if keyLen >= 0 {
+			let k = try rr.ReadRawBytes(keyLen)
+			keyOpt = .Some(k)
+		}
+
+		let valLen = try rr.ReadVarint() as I64
+		var valOpt: ?List[U8] = .None
+		if valLen >= 0 {
+			let v = try rr.ReadRawBytes(valLen)
+			valOpt = .Some(v)
+		}
+
+		let hdrCount = try rr.ReadVarint() as I64
+		if hdrCount < 0 {
+			return .Err("kafka record batch: negative headersCount " + I64ToString(hdrCount))
+		}
+		let hdrs: List[RecordHeader] = []
+		var hi: I64 = 0
+		for hi < hdrCount {
+			let hkLen = try rr.ReadVarint() as I64
+			if hkLen < 0 { return .Err("kafka record batch: negative header key length") }
+			let hk = try rr.ReadRawString(hkLen)
+			let hvLen = try rr.ReadVarint() as I64
+			var hvOpt: ?List[U8] = .None
+			if hvLen >= 0 {
+				let hv = try rr.ReadRawBytes(hvLen)
+				hvOpt = .Some(hv)
+			}
+			hdrs.Push(RecordHeader{ key: hk; value: hvOpt })
+			hi += 1
+		}
+
+		records.Push(Record{
+			offset: baseOffset + offDelta
+			timestamp: baseTimestamp + tsDelta
+			attributes: recAttrs
+			key: keyOpt
+			value: valOpt
+			headers: hdrs
+		})
+
+		br.pos = recEnd
+		i += 1
+	}
+
+	let batch = RecordBatch{
+		baseOffset: baseOffset
+		partitionLeaderEpoch: partitionLeaderEpoch
+		magic: magic
+		crc: crc
+		attributes: attributes
+		lastOffsetDelta: lastOffsetDelta
+		baseTimestamp: baseTimestamp
+		maxTimestamp: maxTimestamp
+		producerId: producerId
+		producerEpoch: producerEpoch
+		baseSequence: baseSequence
+		records: records
+	}
+	.Ok(.(batch, totalBatchSize))
+}
+
+/// Decodes a single complete RecordBatch v2 from `buf`.
+pub fun DecodeRecordBatch(buf: List[U8]) -> RecordBatch ! String {
+	let pair = try DecodeRecordBatchAt(buf, 0)
+	.Ok(pair.0)
+}
+
+/// Decodes all consecutive complete RecordBatch v2 batches from a Fetch response's
+/// `records` byte buffer.
+///
+/// Per Kafka Fetch semantics, brokers may truncate the final batch at `max_bytes`;
+/// any trailing incomplete batch is safely ignored once at least one batch or
+/// fewer than `12 + batchLength` bytes remain.
+pub fun DecodeRecordBatches(buf: List[U8]) -> List[RecordBatch] ! String {
+	let out: List[RecordBatch] = []
+	var pos: I64 = 0
+	for pos < buf.Len() {
+		let rem = buf.Len() - pos
+		if rem < 12 {
+			// Partial trailing batch header truncated by broker max_bytes.
+			break
+		}
+		var peek = WireReader.FromRange(buf, pos + 8, pos + 12)
+		let batchLen = try peek.ReadI32() as I64
+		if batchLen < 49 {
+			return .Err("kafka record batch: invalid batchLength " + I64ToString(batchLen))
+		}
+		if rem < 12 + batchLen {
+			// Partial trailing batch truncated by broker max_bytes.
+			break
+		}
+		let pair = try DecodeRecordBatchAt(buf, pos)
+		out.Push(pair.0)
+		pos += pair.1
+	}
+	.Ok(out)
+}

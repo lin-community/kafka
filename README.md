@@ -1,0 +1,140 @@
+# kafka
+
+Pure-Lin Apache Kafka binary wire protocol client for the [Lin](https://github.com/linlang-dev/lin) programming language.
+
+## Features
+
+- **100% Pure Lin (`[pure]`) & Zero External Dependencies**: Built strictly on Lin's standard library (`std.strings`, `std.net`, `std.time`). No C / `librdkafka` FFI required.
+- **Target-Independent Binary Wire Protocol & RecordBatch v2 Codec**:
+  - Length-prefixed request/response framing, `RequestHeader` v1/v2 (KIP-482), `ResponseHeader` v0/v1 (including KIP-511 `ApiVersions` v0 response header handling).
+  - Big-endian binary primitives, unsigned base-128 varint, overflow-free ZigZag `VARINT` / `VARLONG`, nullable & compact strings/bytes/arrays, and KIP-482 `TAG_BUFFER` tagged fields.
+  - Pure-Lin **CRC32C (Castagnoli, reflected polynomial `0x82F63B78`)** verified against all RFC 3720 / iSCSI Appendix B.4 test vectors (`"123456789" -> 0xE3069283`).
+  - Full **RecordBatch v2 (`magic = 2`)** encoder & decoder with automatic `batchLength` / CRC32C generation, integrity verification, per-record keys/values/headers/offsets/timestamps, multi-batch decoding, and graceful handling of `max_bytes`-truncated trailing batches.
+  - Canonical `KafkaErrorCode` enum (`None`, `UnknownTopicOrPartition`, `NotLeaderOrFollower`, `TopicAlreadyExists`, `CoordinatorLoadInProgress`, `UnsupportedVersion`, etc.) with `IsOk()`, `IsRetriable()`, and `Name()`.
+- **Apache Kafka Protocol APIs**:
+  - `ApiVersions` (v0–v3, with automatic KIP-511 v3 -> v0 fallback)
+  - `Metadata` (v1, v4, and flexible v9)
+  - `CreateTopics` (v0, v3) & `DeleteTopics` (v0, v3)
+  - `Produce` (v3–v7 with RecordBatch v2, acks, timeout, baseOffset response)
+  - `Fetch` (v4–v11 with RecordBatch v2 decoding & control-batch filtering)
+  - `ListOffsets` (v1–v5: `OFFSET_EARLIEST = -2`, `OFFSET_LATEST = -1`, or timestamp)
+  - Consumer group basics: `FindCoordinator` (v0–v2), `OffsetCommit` (v2–v7), `OffsetFetch` (v1–v5)
+- **High-Level `std.net` Client (`BuildTarget.HAS_NET`)**:
+  - `KafkaClient` (`Connect`, `ApiVersions`, `Metadata`, `MetadataVersion`, `CreateTopic`, `DeleteTopic`, `ListOffsets`, `EarliestOffset`, `LatestOffset`, `Produce`, `ProduceBatch`, `Fetch`, `FindCoordinator`, `CommitOffset`, `FetchOffset`, `Close`)
+  - `Producer` (`Connect`, `Send`, `SendString`, `SendTo`, `SendBatch`, `Close`)
+  - `Consumer` (`Connect`, `Seek`, `SeekToBeginning`, `SeekToEnd`, `SeekToCommitted`, `Poll`, `Commit`, `Position`, `Close`)
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/kafka" = "0.1.0"
+```
+
+```bash
+lin fetch
+```
+
+## Quick Start
+
+```lin
+import kafka
+
+fun Run() -> Unit ! kafka.KafkaError {
+	var client = try kafka.KafkaClient.Connect("127.0.0.1:9092")
+	defer { client.Close() }
+
+	// Inspect broker APIs & create a topic
+	let apis = try client.ApiVersions()
+	Println("Broker advertises " + I64ToString(apis.apiKeys.Len()) + " APIs")
+	_ = try client.CreateTopic("orders", 1 as I32, 1 as I16)
+
+	// Produce a record with key and headers (RecordBatch v2 + CRC32C)
+	let headers: List[kafka.RecordHeader] = [
+		kafka.RecordHeader.FromString("trace-id", "tr-001"),
+		kafka.RecordHeader.FromString("source", "lin"),
+	]
+	let produced = try client.Produce(
+		"orders",
+		0 as I32,
+		.Some(kafka.StringToBytes("order-42")),
+		.Some(kafka.StringToBytes("{\"total\":99}")),
+		headers,
+	)
+	Println("Produced at offset " + I64ToString(produced.baseOffset))
+
+	// Fetch records and inspect keys, values, and headers
+	let fetched = try client.Fetch("orders", 0 as I32, 0, 1048576 as I32)
+	var i: I64 = 0
+	for i < fetched.records.Len() {
+		let rec = fetched.records[i]
+		if let .Some(v) = rec.ValueString() {
+			Println("offset=" + I64ToString(rec.offset) + " value=" + v)
+		}
+		i += 1
+	}
+
+	// Commit and fetch consumer group offsets
+	try client.CommitOffset("orders-group", "orders", 0 as I32, produced.baseOffset + 1, .Some("v1"))
+	let committed = try client.FetchOffset("orders-group", "orders", 0 as I32)
+	Println("Committed offset: " + I64ToString(committed.committedOffset))
+	.Ok(.())
+}
+
+pub fun Main() -> I64 {
+	match Run() {
+		.Ok(_) => 0
+		.Err(e) => {
+			Println(e.ToString())
+			1
+		}
+	}
+}
+```
+
+### Producer & Consumer Helpers
+
+```lin
+import kafka
+
+fun StreamExample() -> Unit ! kafka.KafkaError {
+	var producer = try kafka.Producer.Connect("127.0.0.1:9092", "events")
+	defer { producer.Close() }
+	_ = try producer.SendString(0 as I32, "user-1", "signed_in")
+
+	var consumer = try kafka.Consumer.Connect("127.0.0.1:9092", "analytics-group", "events", 0 as I32)
+	defer { consumer.Close() }
+	_ = try consumer.SeekToCommitted()
+
+	let records = try consumer.Poll()
+	if records.Len() > 0 {
+		try consumer.Commit()
+	}
+	.Ok(.())
+}
+```
+
+## Testing
+
+Default unit and in-process loopback mock broker tests run completely offline:
+
+```bash
+lin test --no-cache
+```
+
+To also run the live integration test suite against a real Kafka / Redpanda broker:
+
+```bash
+docker run -d --name redpanda-test -p 19092:19092 redpandadata/redpanda:latest \
+  redpanda start --smp 1 --memory 512M --overprovisioned --node-id 0 --mode dev-container \
+  --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 \
+  --advertise-kafka-addr internal://127.0.0.1:9092,external://127.0.0.1:19092
+
+LIN_KAFKA_TEST_ADDR=127.0.0.1:19092 lin test --no-cache -v
+
+docker rm -f redpanda-test
+```
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).

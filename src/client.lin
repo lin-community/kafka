@@ -1,0 +1,857 @@
+//! High-level pure-Lin Apache Kafka client (`KafkaClient`), `Producer`, and
+//! `Consumer` helpers built on `std.net.TcpStream`.
+//!
+//! Available on all targets with `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+import std.time
+
+pub const DEFAULT_KAFKA_PORT: I64 = 9092
+
+pub struct KafkaConfig {
+	pub host: String
+	pub port: I64
+	pub clientId: String
+	pub connectTimeoutMs: I64
+	pub readTimeoutMs: I64
+	pub acks: I16
+	pub produceTimeoutMs: I32
+	pub fetchMaxWaitMs: I32
+	pub fetchMinBytes: I32
+	pub fetchMaxBytes: I32
+}
+
+def KafkaConfig {
+	/// Default Apache Kafka broker TCP port.
+
+	/// Configuration parameters for `KafkaClient`, `Producer`, and `Consumer`.
+
+	/// Returns default configuration targeting `127.0.0.1:9092`.
+	pub fun Default() -> KafkaConfig {
+		KafkaConfig{
+			host: "127.0.0.1"
+			port: DEFAULT_KAFKA_PORT
+			clientId: "lin-kafka"
+			connectTimeoutMs: 10000
+			readTimeoutMs: 30000
+			acks: ACKS_LEADER
+			produceTimeoutMs: 10000 as I32
+			fetchMaxWaitMs: 500 as I32
+			fetchMinBytes: 1 as I32
+			fetchMaxBytes: 1048576 as I32
+		}
+	}
+
+	/// Creates a `KafkaConfig` for `host:port`.
+
+	pub fun New(host: String, port: I64) -> KafkaConfig {
+		let h = if host == "" { "127.0.0.1" } else { host }
+		let p = if port <= 0 { DEFAULT_KAFKA_PORT } else { port }
+		KafkaConfig{
+			host: h
+			port: p
+			clientId: "lin-kafka"
+			connectTimeoutMs: 10000
+			readTimeoutMs: 30000
+			acks: ACKS_LEADER
+			produceTimeoutMs: 10000 as I32
+			fetchMaxWaitMs: 500 as I32
+			fetchMinBytes: 1 as I32
+			fetchMaxBytes: 1048576 as I32
+		}
+	}
+
+	/// Parses a broker address string (`"host:port"`, `"host"`, or `"kafka://host:port"`).
+
+	pub fun FromAddr(addr: String) -> KafkaConfig ! KafkaError {
+		let pair = try ParseBrokerAddr(addr)
+		.Ok(KafkaConfig.New(pair.0, pair.1))
+	}
+
+	/// Returns a copy with a custom `clientId`.
+
+	pub fun WithClientId(self, clientId: String) -> KafkaConfig {
+		KafkaConfig{
+			host: self.host
+			port: self.port
+			clientId: clientId
+			connectTimeoutMs: self.connectTimeoutMs
+			readTimeoutMs: self.readTimeoutMs
+			acks: self.acks
+			produceTimeoutMs: self.produceTimeoutMs
+			fetchMaxWaitMs: self.fetchMaxWaitMs
+			fetchMinBytes: self.fetchMinBytes
+			fetchMaxBytes: self.fetchMaxBytes
+		}
+	}
+
+	/// Returns a copy with a custom `acks` mode (`ACKS_NONE`, `ACKS_LEADER`, `ACKS_ALL`).
+
+	pub fun WithAcks(self, acks: I16) -> KafkaConfig {
+		KafkaConfig{
+			host: self.host
+			port: self.port
+			clientId: self.clientId
+			connectTimeoutMs: self.connectTimeoutMs
+			readTimeoutMs: self.readTimeoutMs
+			acks: acks
+			produceTimeoutMs: self.produceTimeoutMs
+			fetchMaxWaitMs: self.fetchMaxWaitMs
+			fetchMinBytes: self.fetchMinBytes
+			fetchMaxBytes: self.fetchMaxBytes
+		}
+	}
+}
+
+fun ParsePositiveInt(s: String) -> I64 ! KafkaError {
+	if s.Len() == 0 { return .Err(KafkaError.Client("kafka: empty port number")) }
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .Err(KafkaError.Client("kafka: invalid port '" + s + "'"))
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		if acc > 65535 {
+			return .Err(KafkaError.Client("kafka: port out of range '" + s + "'"))
+		}
+		i += 1
+	}
+	if acc <= 0 { return .Err(KafkaError.Client("kafka: port must be > 0")) }
+	.Ok(acc)
+}
+
+/// Parses `"host:port"`, `"host"`, or `"kafka://host:port"` into `.(host, port)`.
+pub fun ParseBrokerAddr(addr: String) -> struct(String, I64) ! KafkaError {
+	var clean = addr
+	if clean.StartsWith("kafka://") {
+		clean = clean.Slice(8, clean.Len())
+	}
+	if clean == "" { return .Err(KafkaError.Client("kafka: empty broker address")) }
+	// Find last ':' for host:port split (supports IPv4 & hostnames).
+	var colonIdx: I64 = -1
+	var i: I64 = 0
+	for i < clean.Len() {
+		if clean.ByteAt(i) == b':' {
+			colonIdx = i
+		}
+		i += 1
+	}
+	if colonIdx < 0 { return .Ok(.(clean, DEFAULT_KAFKA_PORT)) }
+	let host = clean.Slice(0, colonIdx)
+	let portStr = clean.Slice(colonIdx + 1, clean.Len())
+	if host == "" {
+		return .Err(KafkaError.Client("kafka: missing host in broker address '" + addr + "'"))
+	}
+	let port = try ParsePositiveInt(portStr)
+	.Ok(.(host, port))
+}
+
+fun SendAllKafka(stream: net.TcpStream, bytes: List[U8]) -> Unit ! KafkaError {
+	let data = BytesToString(bytes)
+	var offset: I64 = 0
+	for offset < data.Len() {
+		let sent = match stream.Send(data.Slice(offset, data.Len())) {
+			.Ok(n) => n
+			.Err(e) => return .Err(KafkaError.Client("kafka: tcp send failed: " + e))
+		}
+		if sent <= 0 {
+			return .Err(KafkaError.Client("kafka: socket closed during write"))
+		}
+		offset += sent
+	}
+	.Ok(.())
+}
+
+pub struct KafkaClient {
+	stream: net.TcpStream
+	readBuf: List[U8]
+	readPos: I64
+	nextCorrelationId: I32
+	pub config: KafkaConfig
+	closed: Bool
+}
+
+def KafkaClient {
+	/// Stateful TCP client for the Apache Kafka binary wire protocol.
+
+	/// Connects to a Kafka broker at `addr` (e.g. `"127.0.0.1:9092"`).
+	pub fun Connect(addr: String) -> KafkaClient ! KafkaError {
+		let cfg = try KafkaConfig.FromAddr(addr)
+		KafkaClient.ConnectConfig(cfg)
+	}
+
+	/// Connects to a Kafka broker using an explicit `KafkaConfig`.
+
+	pub fun ConnectConfig(config: KafkaConfig) -> KafkaClient ! KafkaError {
+		let ip = match net.ResolveHost(config.host) {
+			.Ok(a) => a
+			.Err(e) => return .Err(KafkaError.Client("kafka: failed to resolve host '" + config.host + "': " + e))
+		}
+		var stream = match net.TcpStream.Connect(ip, config.port) {
+			.Ok(s) => s
+			.Err(e) => return .Err(KafkaError.Client("kafka: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e))
+		}
+		if config.readTimeoutMs > 0 {
+			stream.SetReadTimeoutMs(config.readTimeoutMs)
+		}
+		if config.connectTimeoutMs > 0 {
+			stream.SetWriteTimeoutMs(config.connectTimeoutMs)
+		}
+		.Ok(KafkaClient.FromStream(stream, config))
+	}
+
+	/// Wraps an already-connected `std.net.TcpStream` in a `KafkaClient`.
+
+	pub fun FromStream(stream: net.TcpStream, config: KafkaConfig) -> KafkaClient {
+		let emptyBuf: List[U8] = []
+		KafkaClient{
+			stream: stream
+			readBuf: emptyBuf
+			readPos: 0
+			nextCorrelationId: 1 as I32
+			config: config
+			closed: false
+		}
+	}
+
+	/// Returns `true` if this client has been closed.
+
+	pub fun IsClosed(self) -> Bool {
+		self.closed
+	}
+
+	/// Closes the underlying TCP socket (idempotent).
+
+	pub fun Close(var self) {
+		if !self.closed {
+			self.closed = true
+			self.stream.Close()
+		}
+	}
+
+	fun AllocCorrelationId(var self) -> I32 {
+		let id = self.nextCorrelationId
+		self.nextCorrelationId = (id as I64 + 1) as I32
+		if self.nextCorrelationId <= 0 as I32 {
+			self.nextCorrelationId = 1 as I32
+		}
+		id
+	}
+
+	fun CompactReadBuf(var self) {
+		let rem = self.readBuf.Len() - self.readPos
+		if rem <= 0 {
+			self.readBuf.Clear()
+			self.readPos = 0
+			return
+		}
+		if self.readPos >= 4096 && self.readPos * 2 >= self.readBuf.Len() {
+			self.readBuf = SliceBytes(self.readBuf, self.readPos, self.readBuf.Len())
+			self.readPos = 0
+		}
+	}
+
+	fun WriteFrame(var self, frame: List[U8]) -> Unit ! KafkaError {
+		if self.closed { return .Err(KafkaError.Client("kafka: client is closed")) }
+		if let .Err(e) = SendAllKafka(self.stream, frame) {
+			self.Close()
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
+	fun ReadFrame(var self) -> List[U8] ! KafkaError {
+		if self.closed { return .Err(KafkaError.Client("kafka: client is closed")) }
+		for {
+			let unframed = match UnframeKafkaPacket(self.readBuf, self.readPos) {
+				.Ok(v) => v
+				.Err(e) => {
+					self.Close()
+					return .Err(KafkaError.Client(e))
+				}
+			}
+			match unframed {
+				.Some(pair) => {
+					self.readPos += pair.1
+					self.CompactReadBuf()
+					return .Ok(pair.0)
+				}
+				.None => {
+					let chunk = match self.stream.Recv(16384) {
+						.Ok(c) => c
+						.Err(e) => {
+							self.Close()
+							return .Err(KafkaError.Client("kafka: tcp recv failed: " + e))
+						}
+					}
+					if chunk.Len() == 0 {
+						self.Close()
+						return .Err(KafkaError.Client("kafka: unexpected EOF from broker"))
+					}
+					var i: I64 = 0
+					for i < chunk.Len() {
+						self.readBuf.Push(chunk.ByteAt(i))
+						i += 1
+					}
+				}
+			}
+		}
+		.Err(KafkaError.Client("kafka: connection closed"))
+	}
+
+	fun RoundTrip(var self, frame: List[U8], expectedCorrelationId: I32) -> List[U8] ! KafkaError {
+		try self.WriteFrame(frame)
+		let payload = try self.ReadFrame()
+		if payload.Len() < 4 {
+			return .Err(KafkaError.Client("kafka: response frame too short for correlation_id"))
+		}
+		var r = WireReader.FromRange(payload, 0, 4)
+		let gotCid = match r.ReadI32() {
+			.Ok(v) => v
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		if gotCid != expectedCorrelationId {
+			return .Err(KafkaError.Client("kafka: correlation_id mismatch (expected " + I64ToString(expectedCorrelationId as I64) + ", got " + I64ToString(gotCid as I64) + ")"))
+		}
+		.Ok(payload)
+	}
+
+	/// Queries broker-supported API versions (`ApiVersions` v3 with automatic v0 fallback).
+
+	pub fun ApiVersions(var self) -> ApiVersionsResponse ! KafkaError {
+		let cid = self.AllocCorrelationId()
+		let frame = match EncodeApiVersionsRequest(3 as I16, cid, .Some(self.config.clientId), ApiVersionsRequest.Default()) {
+			.Ok(f) => f
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		let payload = try self.RoundTrip(frame, cid)
+		let resp = match DecodeApiVersionsResponse(3 as I16, payload) {
+			.Ok(r) => r
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		if resp.errorCode == .UnsupportedVersion {
+			let cid2 = self.AllocCorrelationId()
+			let frame0 = match EncodeApiVersionsRequest(0 as I16, cid2, .Some(self.config.clientId), ApiVersionsRequest.Default()) {
+				.Ok(f) => f
+				.Err(e) => return .Err(KafkaError.Client(e))
+			}
+			let payload0 = try self.RoundTrip(frame0, cid2)
+			let resp0 = match DecodeApiVersionsResponse(0 as I16, payload0) {
+				.Ok(r) => r
+				.Err(e) => return .Err(KafkaError.Client(e))
+			}
+			if !resp0.errorCode.IsOk() {
+				return .Err(KafkaError.Protocol(resp0.errorCode, "kafka: ApiVersions failed"))
+			}
+			return .Ok(resp0)
+		}
+		if !resp.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(resp.errorCode, "kafka: ApiVersions failed"))
+		}
+		.Ok(resp)
+	}
+
+	/// Fetches cluster and topic metadata using `Metadata` v4 (`topics = .None` fetches all topics).
+
+	pub fun Metadata(var self, topics: ?List[String]) -> MetadataResponse ! KafkaError {
+		self.MetadataVersion(4 as I16, topics, false)
+	}
+
+	/// Fetches cluster and topic metadata using an explicit `Metadata` API version (`1`, `4`, or `9`).
+
+	pub fun MetadataVersion(var self, apiVersion: I16, topics: ?List[String], allowAutoTopicCreation: Bool) -> MetadataResponse ! KafkaError {
+		let cid = self.AllocCorrelationId()
+		let req = MetadataRequest.New(topics, allowAutoTopicCreation)
+		let frame = match EncodeMetadataRequest(apiVersion, cid, .Some(self.config.clientId), req) {
+			.Ok(f) => f
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		let payload = try self.RoundTrip(frame, cid)
+		match DecodeMetadataResponse(apiVersion, payload) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => .Err(KafkaError.Client(e))
+		}
+	}
+
+	/// Creates a topic using `CreateTopics` v3.
+
+	pub fun CreateTopic(var self, name: String, numPartitions: I32, replicationFactor: I16) -> CreateTopicResult ! KafkaError {
+		let cid = self.AllocCorrelationId()
+		let req = CreateTopicsRequest{
+			topics: [CreatableTopic.New(name, numPartitions, replicationFactor)]
+			timeoutMs: self.config.produceTimeoutMs
+			validateOnly: false
+		}
+		let frame = match EncodeCreateTopicsRequest(3 as I16, cid, .Some(self.config.clientId), req) {
+			.Ok(f) => f
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		let payload = try self.RoundTrip(frame, cid)
+		let resp = match DecodeCreateTopicsResponse(3 as I16, payload) {
+			.Ok(r) => r
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		if resp.topics.Len() == 0 {
+			return .Err(KafkaError.Client("kafka: empty CreateTopics response"))
+		}
+		let res = resp.topics[0]
+		if !res.errorCode.IsOk() {
+			let detail = match res.errorMessage {
+				.Some(m) => "kafka: CreateTopic '" + name + "': " + m
+				.None => "kafka: CreateTopic '" + name + "' failed"
+			}
+			return .Err(KafkaError.Protocol(res.errorCode, detail))
+		}
+		.Ok(res)
+	}
+
+	/// Deletes a topic using `DeleteTopics` v3.
+
+	pub fun DeleteTopic(var self, name: String) -> DeleteTopicResult ! KafkaError {
+		let cid = self.AllocCorrelationId()
+		let req = DeleteTopicsRequest{ topicNames: [name]; timeoutMs: self.config.produceTimeoutMs }
+		let frame = match EncodeDeleteTopicsRequest(3 as I16, cid, .Some(self.config.clientId), req) {
+			.Ok(f) => f
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		let payload = try self.RoundTrip(frame, cid)
+		let resp = match DecodeDeleteTopicsResponse(3 as I16, payload) {
+			.Ok(r) => r
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		if resp.responses.Len() == 0 {
+			return .Err(KafkaError.Client("kafka: empty DeleteTopics response"))
+		}
+		let res = resp.responses[0]
+		if !res.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(res.errorCode, "kafka: DeleteTopic '" + name + "' failed"))
+		}
+		.Ok(res)
+	}
+
+	/// Queries partition offsets using `ListOffsets` v2 (`OFFSET_EARLIEST = -2`, `OFFSET_LATEST = -1`, or Unix ms timestamp).
+
+	pub fun ListOffsets(var self, topic: String, partition: I32, timestamp: I64) -> ListOffsetPartitionResult ! KafkaError {
+		let cid = self.AllocCorrelationId()
+		let req = ListOffsetsRequest{
+			replicaId: -1 as I32
+			isolationLevel: ISOLATION_READ_UNCOMMITTED
+			topics: [ListOffsetTopicRequest{
+			name: topic
+			partitions: [ListOffsetPartitionRequest{
+			partitionIndex: partition
+			currentLeaderEpoch: -1 as I32
+			timestamp: timestamp
+		}]
+		}]
+		}
+		let frame = match EncodeListOffsetsRequest(2 as I16, cid, .Some(self.config.clientId), req) {
+			.Ok(f) => f
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		let payload = try self.RoundTrip(frame, cid)
+		let resp = match DecodeListOffsetsResponse(2 as I16, payload) {
+			.Ok(r) => r
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		if resp.topics.Len() == 0 || resp.topics[0].partitions.Len() == 0 {
+			return .Err(KafkaError.Client("kafka: empty ListOffsets response"))
+		}
+		let part = resp.topics[0].partitions[0]
+		if !part.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(part.errorCode, "kafka: ListOffsets failed for " + topic))
+		}
+		.Ok(part)
+	}
+
+	/// Returns the earliest available offset for `(topic, partition)`.
+
+	pub fun EarliestOffset(var self, topic: String, partition: I32) -> I64 ! KafkaError {
+		let res = try self.ListOffsets(topic, partition, OFFSET_EARLIEST)
+		.Ok(res.offset)
+	}
+
+	/// Returns the latest (log-end) offset for `(topic, partition)`.
+
+	pub fun LatestOffset(var self, topic: String, partition: I32) -> I64 ! KafkaError {
+		let res = try self.ListOffsets(topic, partition, OFFSET_LATEST)
+		.Ok(res.offset)
+	}
+
+	/// Produces a single record to `(topic, partition)` using `Produce` v5 and RecordBatch v2.
+
+	pub fun Produce(var self, topic: String, partition: I32, key: ?List[U8], value: ?List[U8], headers: List[RecordHeader]) -> ProducePartitionResult ! KafkaError {
+		let rec = Record.New(key, value, headers)
+		self.ProduceBatch(topic, partition, [rec])
+	}
+
+	/// Produces a batch of records to `(topic, partition)` as a single RecordBatch v2 via `Produce` v5.
+
+	pub fun ProduceBatch(var self, topic: String, partition: I32, records: List[Record]) -> ProducePartitionResult ! KafkaError {
+		if records.Len() == 0 {
+			return .Err(KafkaError.Client("kafka: ProduceBatch requires at least one record"))
+		}
+		let nowMs = time.SystemTime.Now().UnixMillis()
+		let batch = RecordBatch.FromRecords(records, nowMs)
+		let encodedBatch = batch.Encode()
+
+		let cid = self.AllocCorrelationId()
+		let req = ProduceRequest{
+			transactionalId: .None
+			acks: self.config.acks
+			timeoutMs: self.config.produceTimeoutMs
+			topicData: [ProduceTopicData{
+			name: topic
+			partitions: [ProducePartitionData{ index: partition; records: encodedBatch }]
+		}]
+		}
+		let frame = match EncodeProduceRequest(5 as I16, cid, .Some(self.config.clientId), req) {
+			.Ok(f) => f
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+
+		if self.config.acks == ACKS_NONE {
+			try self.WriteFrame(frame)
+			return .Ok(ProducePartitionResult{
+				index: partition
+				errorCode: .None
+				baseOffset: -1
+				logAppendTimeMs: -1
+				logStartOffset: -1
+			})
+		}
+
+		let payload = try self.RoundTrip(frame, cid)
+		let resp = match DecodeProduceResponse(5 as I16, payload) {
+			.Ok(r) => r
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		if resp.responses.Len() == 0 || resp.responses[0].partitions.Len() == 0 {
+			return .Err(KafkaError.Client("kafka: empty Produce response"))
+		}
+		let part = resp.responses[0].partitions[0]
+		if !part.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(part.errorCode, "kafka: Produce failed for " + topic))
+		}
+		.Ok(part)
+	}
+
+	/// Fetches records starting at `offset` from `(topic, partition)` using `Fetch` v5.
+
+	pub fun Fetch(var self, topic: String, partition: I32, offset: I64, maxBytes: I32) -> FetchPartitionResult ! KafkaError {
+		let limit = if maxBytes <= 0 as I32 { self.config.fetchMaxBytes } else { maxBytes }
+		let cid = self.AllocCorrelationId()
+		let req = FetchRequest.Single(topic, partition, offset, self.config.fetchMaxWaitMs, self.config.fetchMinBytes, limit)
+		let frame = match EncodeFetchRequest(5 as I16, cid, .Some(self.config.clientId), req) {
+			.Ok(f) => f
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		let payload = try self.RoundTrip(frame, cid)
+		let resp = match DecodeFetchResponse(5 as I16, payload) {
+			.Ok(r) => r
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		if !resp.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(resp.errorCode, "kafka: Fetch failed"))
+		}
+		if resp.responses.Len() == 0 || resp.responses[0].partitions.Len() == 0 {
+			return .Err(KafkaError.Client("kafka: empty Fetch response"))
+		}
+		let part = resp.responses[0].partitions[0]
+		if !part.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(part.errorCode, "kafka: Fetch partition failed for " + topic))
+		}
+		.Ok(part)
+	}
+
+	/// Discovers the coordinator broker for consumer group `groupId` using `FindCoordinator` v2.
+
+	pub fun FindCoordinator(var self, groupId: String) -> FindCoordinatorResponse ! KafkaError {
+		let cid = self.AllocCorrelationId()
+		let req = FindCoordinatorRequest{ key: groupId; keyType: COORDINATOR_TYPE_GROUP }
+		let frame = match EncodeFindCoordinatorRequest(2 as I16, cid, .Some(self.config.clientId), req) {
+			.Ok(f) => f
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		let payload = try self.RoundTrip(frame, cid)
+		let resp = match DecodeFindCoordinatorResponse(2 as I16, payload) {
+			.Ok(r) => r
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		if !resp.errorCode.IsOk() {
+			let msg = match resp.errorMessage {
+				.Some(m) => "kafka: FindCoordinator '" + groupId + "': " + m
+				.None => "kafka: FindCoordinator '" + groupId + "' failed"
+			}
+			return .Err(KafkaError.Protocol(resp.errorCode, msg))
+		}
+		.Ok(resp)
+	}
+
+	/// Commits an offset for `(groupId, topic, partition)` using standalone `OffsetCommit` v3.
+
+	pub fun CommitOffset(var self, groupId: String, topic: String, partition: I32, offset: I64, metadata: ?String) -> Unit ! KafkaError {
+		let cid = self.AllocCorrelationId()
+		let req = OffsetCommitRequest{
+			groupId: groupId
+			generationId: -1 as I32
+			memberId: ""
+			groupInstanceId: .None
+			retentionTimeMs: -1
+			topics: [OffsetCommitTopicRequest{
+			name: topic
+			partitions: [OffsetCommitPartitionRequest{
+			partitionIndex: partition
+			committedOffset: offset
+			committedLeaderEpoch: -1 as I32
+			committedMetadata: metadata
+		}]
+		}]
+		}
+		let frame = match EncodeOffsetCommitRequest(3 as I16, cid, .Some(self.config.clientId), req) {
+			.Ok(f) => f
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		let payload = try self.RoundTrip(frame, cid)
+		let resp = match DecodeOffsetCommitResponse(3 as I16, payload) {
+			.Ok(r) => r
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		if resp.topics.Len() == 0 || resp.topics[0].partitions.Len() == 0 {
+			return .Err(KafkaError.Client("kafka: empty OffsetCommit response"))
+		}
+		let part = resp.topics[0].partitions[0]
+		if !part.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(part.errorCode, "kafka: OffsetCommit failed for " + groupId + "/" + topic))
+		}
+		.Ok(.())
+	}
+
+	/// Fetches the last committed offset for `(groupId, topic, partition)` using `OffsetFetch` v3.
+	///
+	/// Note: If no offset has been committed yet, Kafka returns `committedOffset == -1` with `errorCode == .None`.
+
+	pub fun FetchOffset(var self, groupId: String, topic: String, partition: I32) -> OffsetFetchPartitionResult ! KafkaError {
+		let cid = self.AllocCorrelationId()
+		let req = OffsetFetchRequest{
+			groupId: groupId
+			topics: .Some([OffsetFetchTopicRequest{ name: topic; partitionIndexes: [partition] }])
+		}
+		let frame = match EncodeOffsetFetchRequest(3 as I16, cid, .Some(self.config.clientId), req) {
+			.Ok(f) => f
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		let payload = try self.RoundTrip(frame, cid)
+		let resp = match DecodeOffsetFetchResponse(3 as I16, payload) {
+			.Ok(r) => r
+			.Err(e) => return .Err(KafkaError.Client(e))
+		}
+		if !resp.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(resp.errorCode, "kafka: OffsetFetch failed for " + groupId))
+		}
+		if resp.topics.Len() == 0 || resp.topics[0].partitions.Len() == 0 {
+			return .Err(KafkaError.Client("kafka: empty OffsetFetch response"))
+		}
+		let part = resp.topics[0].partitions[0]
+		if !part.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(part.errorCode, "kafka: OffsetFetch partition failed for " + topic))
+		}
+		.Ok(part)
+	}
+}
+
+pub struct Producer {
+	pub client: KafkaClient
+	pub defaultTopic: String
+}
+
+def Producer {
+	// ============================================================================
+	// High-Level Producer & Consumer Helpers
+	// ============================================================================
+
+	/// High-level Kafka producer helper bound to a default topic.
+
+	/// Connects to `addr` and creates a `Producer` targeting `defaultTopic`.
+	pub fun Connect(addr: String, defaultTopic: String) -> Producer ! KafkaError {
+		let client = try KafkaClient.Connect(addr)
+		.Ok(Producer{ client: client; defaultTopic: defaultTopic })
+	}
+
+	/// Connects using an explicit `KafkaConfig` and creates a `Producer` targeting `defaultTopic`.
+
+	pub fun ConnectConfig(config: KafkaConfig, defaultTopic: String) -> Producer ! KafkaError {
+		let client = try KafkaClient.ConnectConfig(config)
+		.Ok(Producer{ client: client; defaultTopic: defaultTopic })
+	}
+
+	/// Wraps an existing `KafkaClient` in a `Producer`.
+
+	pub fun FromClient(client: KafkaClient, defaultTopic: String) -> Producer {
+		Producer{ client: client; defaultTopic: defaultTopic }
+	}
+
+	/// Produces a single record to `defaultTopic` on `partition`, returning its assigned offset.
+
+	pub fun Send(var self, partition: I32, key: ?List[U8], value: ?List[U8], headers: List[RecordHeader]) -> I64 ! KafkaError {
+		let res = try self.client.Produce(self.defaultTopic, partition, key, value, headers)
+		.Ok(res.baseOffset)
+	}
+
+	/// Produces a single UTF-8 string key/value record to `defaultTopic` on `partition`.
+
+	pub fun SendString(var self, partition: I32, key: String, value: String) -> I64 ! KafkaError {
+		let emptyHeaders: List[RecordHeader] = []
+		let res = try self.client.Produce(self.defaultTopic, partition, .Some(StringToBytes(key)), .Some(StringToBytes(value)), emptyHeaders)
+		.Ok(res.baseOffset)
+	}
+
+	/// Produces a single record to an explicit `topic` and `partition`, returning its assigned offset.
+
+	pub fun SendTo(var self, topic: String, partition: I32, key: ?List[U8], value: ?List[U8], headers: List[RecordHeader]) -> I64 ! KafkaError {
+		let res = try self.client.Produce(topic, partition, key, value, headers)
+		.Ok(res.baseOffset)
+	}
+
+	/// Produces a batch of records to `defaultTopic` on `partition`, returning the batch's base offset.
+
+	pub fun SendBatch(var self, partition: I32, records: List[Record]) -> I64 ! KafkaError {
+		let res = try self.client.ProduceBatch(self.defaultTopic, partition, records)
+		.Ok(res.baseOffset)
+	}
+
+	/// Closes the underlying `KafkaClient`.
+
+	pub fun Close(var self) {
+		self.client.Close()
+	}
+}
+
+pub struct Consumer {
+	pub client: KafkaClient
+	pub groupId: String
+	pub topic: String
+	pub partition: I32
+	pub nextOffset: I64
+	pub maxBytes: I32
+}
+
+def Consumer {
+	/// High-level single-partition Kafka consumer helper with offset tracking and group commits.
+
+	/// Connects to `addr` and creates a `Consumer` for `(groupId, topic, partition)` starting at offset `0`.
+	pub fun Connect(addr: String, groupId: String, topic: String, partition: I32) -> Consumer ! KafkaError {
+		let client = try KafkaClient.Connect(addr)
+		let maxB = client.config.fetchMaxBytes
+		.Ok(Consumer{
+			client: client
+			groupId: groupId
+			topic: topic
+			partition: partition
+			nextOffset: 0
+			maxBytes: maxB
+		})
+	}
+
+	/// Connects using an explicit `KafkaConfig` and creates a `Consumer`.
+
+	pub fun ConnectConfig(config: KafkaConfig, groupId: String, topic: String, partition: I32) -> Consumer ! KafkaError {
+		let client = try KafkaClient.ConnectConfig(config)
+		let maxB = client.config.fetchMaxBytes
+		.Ok(Consumer{
+			client: client
+			groupId: groupId
+			topic: topic
+			partition: partition
+			nextOffset: 0
+			maxBytes: maxB
+		})
+	}
+
+	/// Wraps an existing `KafkaClient` in a `Consumer`.
+
+	pub fun FromClient(client: KafkaClient, groupId: String, topic: String, partition: I32) -> Consumer {
+		let maxB = client.config.fetchMaxBytes
+		Consumer{
+			client: client
+			groupId: groupId
+			topic: topic
+			partition: partition
+			nextOffset: 0
+			maxBytes: maxB
+		}
+	}
+
+	/// Returns the next offset that will be fetched by `Poll`.
+
+	pub fun Position(self) -> I64 {
+		self.nextOffset
+	}
+
+	/// Seeks the consumer's next fetch offset directly to `offset`.
+
+	pub fun Seek(var self, offset: I64) {
+		self.nextOffset = offset
+	}
+
+	/// Seeks to the partition's earliest offset via `ListOffsets` and returns it.
+
+	pub fun SeekToBeginning(var self) -> I64 ! KafkaError {
+		let off = try self.client.EarliestOffset(self.topic, self.partition)
+		self.nextOffset = off
+		.Ok(off)
+	}
+
+	/// Seeks to the partition's latest (log-end) offset via `ListOffsets` and returns it.
+
+	pub fun SeekToEnd(var self) -> I64 ! KafkaError {
+		let off = try self.client.LatestOffset(self.topic, self.partition)
+		self.nextOffset = off
+		.Ok(off)
+	}
+
+	/// Seeks to the group's last committed offset (falling back to earliest if none committed).
+
+	pub fun SeekToCommitted(var self) -> I64 ! KafkaError {
+		let res = try self.client.FetchOffset(self.groupId, self.topic, self.partition)
+		if res.committedOffset >= 0 {
+			self.nextOffset = res.committedOffset
+			return .Ok(res.committedOffset)
+		}
+		self.SeekToBeginning()
+	}
+
+	/// Polls for records starting at `self.nextOffset` and advances `self.nextOffset`
+	/// past all returned records (`lastRecord.offset + 1`).
+
+	pub fun Poll(var self) -> List[Record] ! KafkaError {
+		let part = try self.client.Fetch(self.topic, self.partition, self.nextOffset, self.maxBytes)
+		let delivered: List[Record] = []
+		var i: I64 = 0
+		for i < part.records.Len() {
+			let rec = part.records[i]
+			if rec.offset >= self.nextOffset {
+				delivered.Push(rec)
+				self.nextOffset = rec.offset + 1
+			}
+			i += 1
+		}
+		.Ok(delivered)
+	}
+
+	/// Commits `self.nextOffset` for `(self.groupId, self.topic, self.partition)`.
+
+	pub fun Commit(var self) -> Unit ! KafkaError {
+		self.client.CommitOffset(self.groupId, self.topic, self.partition, self.nextOffset, .None)
+	}
+
+	/// Closes the underlying `KafkaClient`.
+
+	pub fun Close(var self) {
+		self.client.Close()
+	}
+}

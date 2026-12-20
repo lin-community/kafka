@@ -1,0 +1,62 @@
+//! Pure-Lin CRC32C (Castagnoli, reflected polynomial `0x82F63B78`) checksum
+//! used by Apache Kafka RecordBatch v2 framing (KIP-98).
+//!
+//! Verified against RFC 3720 / iSCSI vector: `Crc32cString("123456789") == 0xE3069283`.
+//! Zero OS or external dependencies; compiles on all Lin targets.
+
+/// Reflected Castagnoli polynomial (`0x82F63B78`).
+pub const CRC32C_POLY: U32 = 0x82F63B78 as U32
+
+/// Incrementally updates a CRC32C checksum over `data[start..end]`.
+///
+/// Pass `0 as U32` as `initial` to start a new checksum, or pass a previously
+/// returned checksum to stream across multiple buffers.
+pub fun Crc32cUpdate(initial: U32, data: List[U8], start: I64, end: I64) -> U32 {
+	var crc = initial ^ 0xFFFFFFFF as U32
+	var i = if start < 0 { 0 } else { start }
+	let limit = if end > data.Len() { data.Len() } else { end }
+	for i < limit {
+		crc = crc ^ data[i] as U32
+		var bit: I64 = 0
+		for bit < 8 {
+			if crc & 1 as U32 != 0 as U32 {
+				crc = crc >> 1 ^ CRC32C_POLY
+			} else {
+				crc = crc >> 1
+			}
+			bit += 1
+		}
+		i += 1
+	}
+	crc ^ 0xFFFFFFFF as U32
+}
+
+/// Computes the CRC32C (Castagnoli) checksum over `data[start..end]`.
+pub fun Crc32cRange(data: List[U8], start: I64, end: I64) -> U32 {
+	Crc32cUpdate(0 as U32, data, start, end)
+}
+
+/// Computes the CRC32C (Castagnoli) checksum over all bytes in `data`.
+pub fun Crc32c(data: List[U8]) -> U32 {
+	Crc32cRange(data, 0, data.Len())
+}
+
+/// Computes the CRC32C (Castagnoli) checksum over the raw UTF-8 bytes of `s`.
+pub fun Crc32cString(s: String) -> U32 {
+	var crc: U32 = 0xFFFFFFFF as U32
+	var i: I64 = 0
+	for i < s.Len() {
+		crc = crc ^ s.ByteAt(i) as U32
+		var bit: I64 = 0
+		for bit < 8 {
+			if crc & 1 as U32 != 0 as U32 {
+				crc = crc >> 1 ^ CRC32C_POLY
+			} else {
+				crc = crc >> 1
+			}
+			bit += 1
+		}
+		i += 1
+	}
+	crc ^ 0xFFFFFFFF as U32
+}
