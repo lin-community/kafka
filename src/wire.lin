@@ -9,6 +9,8 @@ import std.strings
 // --- Byte / String Conversion Utilities ---
 
 /// Appends raw UTF-8 bytes of `s` directly into `dst`.
+/// NOTE(lin): `List[T]` has no reserve/bulk-append API (LIN_ISSUES #ISSUE-019), so this loop
+/// remains the only pure-Lin way to append into an existing `List[U8]`.
 pub fun AppendStringBytes(dst: List[U8], s: String) {
 	let n = s.Len()
 	var i: I64 = 0
@@ -19,6 +21,7 @@ pub fun AppendStringBytes(dst: List[U8], s: String) {
 }
 
 /// Appends `src[start..end]` directly into `dst`.
+/// NOTE(lin): still bytewise pending `List[T]` bulk append (LIN_ISSUES #ISSUE-019).
 pub fun AppendBytesRange(dst: List[U8], src: List[U8], start: I64, end: I64) {
 	var i = if start < 0 { 0 } else { start }
 	let limit = if end > src.Len() { src.Len() } else { end }
@@ -36,6 +39,8 @@ pub fun StringToBytes(s: String) -> List[U8] {
 }
 
 /// Converts `bytes[start..end]` into a `String` containing the exact raw bytes.
+/// NOTE(lin): kept bytewise for 0.18 compatibility (`String.FromBytes` is 0.20+ only) and
+/// because `List[T]` lacks bulk append/reserve (LIN_ISSUES #ISSUE-019).
 pub fun BytesToStringRange(bytes: List[U8], start: I64, end: I64) -> String {
 	let sb = StringBuilder.New()
 	var i = if start < 0 { 0 } else { start }
@@ -555,6 +560,7 @@ def WireReader {
 	pub fun ReadRawString(var self, n: I64) -> String ! String {
 		if n < 0 { return .Err("kafka wire: negative string length " + I64ToString(n)) }
 		try self.Ensure(n)
+		// Kept bytewise for 0.18 compatibility (`String.FromBytes` is 0.20+ only).
 		let sb = StringBuilder.New()
 		var i = self.pos
 		let limit = self.pos + n

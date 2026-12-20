@@ -831,7 +831,6 @@ fun TestLoopbackKafkaClientFullLifecycle(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let srvTask = spawn {
-
 		if let .Ok(s) = listener.Accept() {
 			var st = s
 			MockBrokerServe(var st, port, false)
@@ -991,7 +990,6 @@ fun TestLoopbackApiVersionsV3Fallback(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let srvTask = spawn {
-
 		if let .Ok(s) = listener.Accept() {
 			var st = s
 			MockBrokerServe(var st, port, true)
@@ -1000,7 +998,6 @@ fun TestLoopbackApiVersionsV3Fallback(t: ^testing.Test) {
 	}
 
 	var client = match KafkaClient.Connect("127.0.0.1:" + I64ToString(port)) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("Connect failed: " + e.ToString())
@@ -1033,7 +1030,6 @@ fun TestLoopbackProducerAndConsumer(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let srvTask = spawn {
-
 		if let .Ok(s) = listener.Accept() {
 			var st = s
 			MockBrokerServe(var st, port, false)
@@ -1042,7 +1038,6 @@ fun TestLoopbackProducerAndConsumer(t: ^testing.Test) {
 	}
 
 	var client = match KafkaClient.Connect("127.0.0.1:" + I64ToString(port)) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("Connect failed: " + e.ToString())
@@ -1102,6 +1097,22 @@ fun TestConfigTimeoutsAndPipelinedProduceFetchBatches(t: ^testing.Test) {
 	t.Equal(cfg.readTimeoutMs, 4500)
 	t.Equal(cfg.writeTimeoutMs, 6500)
 
+	// API compat: old struct literals omitting writeTimeoutMs compile; 0 inherits readTimeoutMs.
+	let legacyCfg = KafkaConfig{
+		host: "127.0.0.1"
+		port: 9092
+		clientId: "lin-kafka"
+		connectTimeoutMs: 10000
+		readTimeoutMs: 4500
+		acks: ACKS_LEADER
+		produceTimeoutMs: 10000 as I32
+		fetchMaxWaitMs: 500 as I32
+		fetchMinBytes: 1 as I32
+		fetchMaxBytes: 1048576 as I32
+	}
+	t.Equal(legacyCfg.writeTimeoutMs, 0)
+	t.Equal(legacyCfg.readTimeoutMs, 4500)
+
 	// KF-8 & KF-4: verify pipelined produce (multi-correlationId) and FetchBatches / ForEachFetchRecord
 	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
 		.Ok(l) => l
@@ -1113,7 +1124,6 @@ fun TestConfigTimeoutsAndPipelinedProduceFetchBatches(t: ^testing.Test) {
 	let port = listener.Port()
 
 	let srvTask = spawn {
-
 		if let .Ok(s) = listener.Accept() {
 			var st = s
 			MockBrokerServe(var st, port, false)
@@ -1187,7 +1197,6 @@ fun TestLiveKafkaIntegration(t: ^testing.Test) {
 	}
 
 	var client = match KafkaClient.Connect(addr) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("Connect(" + addr + ") failed: " + e.ToString())
@@ -1413,7 +1422,6 @@ fun TestLiveKafkaIntegration(t: ^testing.Test) {
 	}
 
 	var cons = match Consumer.Connect(addr, groupId, topicName, 0 as I32) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("Consumer.Connect failed: " + e.ToString())
@@ -1448,4 +1456,64 @@ fun TestLiveKafkaIntegration(t: ^testing.Test) {
 	if let .Err(e) = client.DeleteTopic(topicName) {
 		t.Fail("live DeleteTopic failed: " + e.ToString())
 	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestClientProtocolCodecErrorPreservesKafkaErrorCode(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		if let .Ok(s) = listener.Accept() {
+			var stream = s
+			defer {
+				stream.Close()
+			}
+			let buf: List[U8] = []
+			let reqPayload = match MockReadFrame(stream, buf) {
+				.Some(p) => p
+				.None => {
+					return 0
+				}
+			}
+			var r = WireReader.New(reqPayload)
+			_ = r.ReadI16()
+			_ = r.ReadI16()
+			let cid = match r.ReadI32() {
+				.Ok(v) => v
+				.Err(_) => 0 as I32
+			}
+			var w = WireWriter.NewFramed()
+			w.WriteI32(cid)
+			_ = SendAllKafka(stream, w.FinishFramed())
+		}
+		0
+	}
+	let cfg = KafkaConfig.New("127.0.0.1", port).WithReadTimeoutMs(3000).WithWriteTimeoutMs(3000)
+	var client = match KafkaClient.ConnectConfig(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectConfig failed: " + e.ToString())
+			_ = srvTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	// Broker replies only a correlation id with no ProduceResponse body -> codec error.
+	match client.ProduceBatch("t", 0 as I32, [Record.FromStrings("k", "v")]) {
+		.Ok(_) => t.Fail("expected malformed Produce response to fail")
+		.Err(e) => {
+			t.Assert(e.code == .CorruptMessage, "expected CorruptMessage code, got " + e.ToString())
+			t.Assert(e.ErrorCode() != .None, "expected preserved structured error code")
+		}
+	}
+	client.Close()
+	_ = srvTask.Join()
+	listener.Close()
 }

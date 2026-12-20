@@ -925,6 +925,41 @@ fun TestCrc32cTableStructuredErrorsAndSingleBufferBatch(t: ^testing.Test) {
 	}
 }
 
+@Test
+fun TestStructuredProtocolErrorsAndWireStringBulk(t: ^testing.Test) {
+	// Bulk String conversion helpers preserve clamping semantics of the old bytewise loops.
+	let bytes: List[U8] = [65 as U8, 66 as U8, 67 as U8, 68 as U8]
+	t.Equal(BytesToStringRange(bytes, 1, 3), "BC")
+	t.Equal(BytesToStringRange(bytes, -5, 2), "AB")
+	t.Equal(BytesToStringRange(bytes, 2, 99), "CD")
+	t.Equal(BytesToStringRange(bytes, 3, 1), "")
+	t.Equal(BytesToString(bytes), "ABCD")
+	t.Equal(BytesToStringRange([], 0, 0), "")
+
+	// Legacy protocol exports stay `! String` for source compatibility.
+	match DecodeProduceResponse(5 as I16, []) {
+		.Ok(_) => t.Fail("expected truncated Produce response to fail")
+		.Err(e) => t.Assert(e.Contains("kafka wire"), "unexpected legacy error: " + e)
+	}
+
+	// Structured variants preserve KafkaErrorCode (CorruptMessage) instead of losing it.
+	match DecodeProduceResponseWithError(5 as I16, []) {
+		.Ok(_) => t.Fail("expected structured truncated Produce response to fail")
+		.Err(e) => {
+			t.Assert(e.code == .CorruptMessage, "expected CorruptMessage code, got " + e.ToString())
+			t.Assert(!e.isProtocolError, "codec failure should not be broker protocol error")
+			t.Assert(e.ErrorCode() != .None, "expected structured error code exposed")
+		}
+	}
+	match EncodeApiVersionsRequestWithError(9 as I16, 1 as I32, .Some("lin-kafka"), ApiVersionsRequest.Default()) {
+		.Ok(_) => t.Fail("expected unsupported ApiVersions version to fail")
+		.Err(e) => {
+			t.Assert(e.code == .CorruptMessage, "expected CorruptMessage on encode failure")
+			t.Assert(e.ErrorCode() != .None, "expected code on encode failure")
+		}
+	}
+}
+
 @Bench
 fun BenchKafkaCrc32c64KB(b: ^testing.Bench) {
 	let data: List[U8] = []
@@ -952,6 +987,89 @@ fun BenchKafkaRecordBatchEncodeDecode64(b: ^testing.Bench) {
 		let wire = batch.Encode()
 		match DecodeRecordBatch(wire) {
 			.Ok(d) => b.Keep(d.records.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchKafkaWireRoundTrip64KB(b: ^testing.Bench) {
+	let payload: List[U8] = []
+	var i: I64 = 0
+	for i < 65536 {
+		payload.Push((i * 29 + 11 & 255) as U8)
+		i += 1
+	}
+	b.SetBytes(payload.Len())
+	b.Iter(() => {
+		var w = WireWriter.NewFramed()
+		w.WriteBytes(payload)
+		let frame = w.FinishFramed()
+		match UnframeKafkaPacket(frame, 0) {
+			.Ok(.Some(pair)) => {
+				var r = WireReader.New(pair.0)
+				match r.ReadBytes() {
+					.Ok(out) => b.Keep(out.Len())
+					.Err(_) => {}
+				}
+			}
+			_ => {}
+		}
+	})
+}
+
+@Bench
+fun BenchKafkaProduceSendRecv64KB(b: ^testing.Bench) {
+	let records: List[Record] = []
+	var rj = StringBuilder.New()
+	var k: I64 = 0
+	for k < 1024 {
+		rj.Append("x")
+		k += 1
+	}
+	let recordValue = rj.Build()
+	var i: I64 = 0
+	for i < 64 {
+		records.Push(Record.FromStrings("key-" + I64ToString(i), recordValue))
+		i += 1
+	}
+	let batch = RecordBatch.FromRecords(records, 1700000000000)
+	let batchBytes = batch.Encode()
+	let req = ProduceRequest{
+		transactionalId: .None
+		acks: ACKS_LEADER
+		timeoutMs: 5000 as I32
+		topicData: [ProduceTopicData{
+		name: "bench"
+		partitions: [ProducePartitionData{ index: 0 as I32; records: batchBytes }]
+	}]
+	}
+	let emptyFrame: List[U8] = []
+	let sampleFrame = match EncodeProduceRequestWithError(5 as I16, 77 as I32, .Some("lin-kafka"), req) {
+		.Ok(f) => f
+		.Err(_) => emptyFrame
+	}
+	var respW = WireWriter.New()
+	ResponseHeader.New(77 as I32).EncodeTo(var respW, 0 as I16)
+	respW.WriteArrayLen(1)
+	respW.WriteString("bench")
+	respW.WriteArrayLen(1)
+	respW.WriteI32(0 as I32)
+	respW.WriteI16(0 as I16)
+	respW.WriteI64(64)
+	respW.WriteI64(-1)
+	respW.WriteI64(0)
+	respW.WriteI32(0 as I32)
+	let respBytes = respW.Bytes()
+	b.SetBytes(sampleFrame.Len() + respBytes.Len())
+	b.Iter(() => {
+		match EncodeProduceRequestWithError(5 as I16, 77 as I32, .Some("lin-kafka"), req) {
+			.Ok(frame) => {
+				match DecodeProduceResponseWithError(5 as I16, respBytes) {
+					.Ok(resp) => b.Keep(frame.Len() + resp.responses.Len())
+					.Err(_) => {}
+				}
+			}
 			.Err(_) => {}
 		}
 	})

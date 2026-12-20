@@ -25,7 +25,8 @@ pub struct KafkaConfig {
 	pub clientId: String
 	pub connectTimeoutMs: I64
 	pub readTimeoutMs: I64
-	pub writeTimeoutMs: I64
+	/// Socket write timeout in ms. `0` inherits `readTimeoutMs` (keeps old struct literals valid).
+	pub writeTimeoutMs: I64 = 0
 	pub acks: I16
 	pub produceTimeoutMs: I32
 	pub fetchMaxWaitMs: I32
@@ -379,25 +380,25 @@ def KafkaClient {
 
 	pub fun ApiVersions(var self) -> ApiVersionsResponse ! KafkaError {
 		let cid = self.AllocCorrelationId()
-		let frame = match EncodeApiVersionsRequest(3 as I16, cid, .Some(self.config.clientId), ApiVersionsRequest.Default()) {
+		let frame = match EncodeApiVersionsRequestWithError(3 as I16, cid, .Some(self.config.clientId), ApiVersionsRequest.Default()) {
 			.Ok(f) => f
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeApiVersionsResponse(3 as I16, payload) {
+		let resp = match DecodeApiVersionsResponseWithError(3 as I16, payload) {
 			.Ok(r) => r
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		if resp.errorCode == .UnsupportedVersion {
 			let cid2 = self.AllocCorrelationId()
-			let frame0 = match EncodeApiVersionsRequest(0 as I16, cid2, .Some(self.config.clientId), ApiVersionsRequest.Default()) {
+			let frame0 = match EncodeApiVersionsRequestWithError(0 as I16, cid2, .Some(self.config.clientId), ApiVersionsRequest.Default()) {
 				.Ok(f) => f
-				.Err(e) => return .Err(KafkaError.Client(e))
+				.Err(e) => return .Err(e)
 			}
 			let payload0 = try self.RoundTrip(frame0, cid2)
-			let resp0 = match DecodeApiVersionsResponse(0 as I16, payload0) {
+			let resp0 = match DecodeApiVersionsResponseWithError(0 as I16, payload0) {
 				.Ok(r) => r
-				.Err(e) => return .Err(KafkaError.Client(e))
+				.Err(e) => return .Err(e)
 			}
 			if !resp0.errorCode.IsOk() {
 				return .Err(KafkaError.Protocol(resp0.errorCode, "kafka: ApiVersions failed"))
@@ -421,14 +422,14 @@ def KafkaClient {
 	pub fun MetadataVersion(var self, apiVersion: I16, topics: ?List[String], allowAutoTopicCreation: Bool) -> MetadataResponse ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = MetadataRequest.New(topics, allowAutoTopicCreation)
-		let frame = match EncodeMetadataRequest(apiVersion, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeMetadataRequestWithError(apiVersion, cid, .Some(self.config.clientId), req) {
 			.Ok(f) => f
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		match DecodeMetadataResponse(apiVersion, payload) {
+		match DecodeMetadataResponseWithError(apiVersion, payload) {
 			.Ok(r) => .Ok(r)
-			.Err(e) => .Err(KafkaError.Client(e))
+			.Err(e) => .Err(e)
 		}
 	}
 
@@ -441,14 +442,14 @@ def KafkaClient {
 			timeoutMs: self.config.produceTimeoutMs
 			validateOnly: false
 		}
-		let frame = match EncodeCreateTopicsRequest(3 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeCreateTopicsRequestWithError(3 as I16, cid, .Some(self.config.clientId), req) {
 			.Ok(f) => f
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeCreateTopicsResponse(3 as I16, payload) {
+		let resp = match DecodeCreateTopicsResponseWithError(3 as I16, payload) {
 			.Ok(r) => r
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		if resp.topics.Len() == 0 {
 			return .Err(KafkaError.Client("kafka: empty CreateTopics response"))
@@ -469,14 +470,14 @@ def KafkaClient {
 	pub fun DeleteTopic(var self, name: String) -> DeleteTopicResult ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = DeleteTopicsRequest{ topicNames: [name]; timeoutMs: self.config.produceTimeoutMs }
-		let frame = match EncodeDeleteTopicsRequest(3 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeDeleteTopicsRequestWithError(3 as I16, cid, .Some(self.config.clientId), req) {
 			.Ok(f) => f
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeDeleteTopicsResponse(3 as I16, payload) {
+		let resp = match DecodeDeleteTopicsResponseWithError(3 as I16, payload) {
 			.Ok(r) => r
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		if resp.responses.Len() == 0 {
 			return .Err(KafkaError.Client("kafka: empty DeleteTopics response"))
@@ -504,14 +505,14 @@ def KafkaClient {
 		}]
 		}]
 		}
-		let frame = match EncodeListOffsetsRequest(2 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeListOffsetsRequestWithError(2 as I16, cid, .Some(self.config.clientId), req) {
 			.Ok(f) => f
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeListOffsetsResponse(2 as I16, payload) {
+		let resp = match DecodeListOffsetsResponseWithError(2 as I16, payload) {
 			.Ok(r) => r
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		if resp.topics.Len() == 0 || resp.topics[0].partitions.Len() == 0 {
 			return .Err(KafkaError.Client("kafka: empty ListOffsets response"))
@@ -564,9 +565,9 @@ def KafkaClient {
 			partitions: [ProducePartitionData{ index: partition; records: encodedBatch }]
 		}]
 		}
-		let frame = match EncodeProduceRequest(5 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeProduceRequestWithError(5 as I16, cid, .Some(self.config.clientId), req) {
 			.Ok(f) => f
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 
 		if self.config.acks == ACKS_NONE {
@@ -581,9 +582,9 @@ def KafkaClient {
 		}
 
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeProduceResponse(5 as I16, payload) {
+		let resp = match DecodeProduceResponseWithError(5 as I16, payload) {
 			.Ok(r) => r
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		if resp.responses.Len() == 0 || resp.responses[0].partitions.Len() == 0 {
 			return .Err(KafkaError.Client("kafka: empty Produce response"))
@@ -622,9 +623,9 @@ def KafkaClient {
 				partitions: [ProducePartitionData{ index: item.partition; records: encodedBatch }]
 			}]
 			}
-			let frame = match EncodeProduceRequest(5 as I16, cid, .Some(self.config.clientId), req) {
+			let frame = match EncodeProduceRequestWithError(5 as I16, cid, .Some(self.config.clientId), req) {
 				.Ok(f) => f
-				.Err(e) => return .Err(KafkaError.Codec(e))
+				.Err(e) => return .Err(e)
 			}
 			frames.Push(frame)
 			cids.Push(cid)
@@ -652,9 +653,9 @@ def KafkaClient {
 		let results: List[ProducePartitionResult] = []
 		i = 0
 		for i < payloads.Len() {
-			let resp = match DecodeProduceResponse(5 as I16, payloads[i]) {
+			let resp = match DecodeProduceResponseWithError(5 as I16, payloads[i]) {
 				.Ok(r) => r
-				.Err(e) => return .Err(KafkaError.Codec(e))
+				.Err(e) => return .Err(e)
 			}
 			if resp.responses.Len() == 0 || resp.responses[0].partitions.Len() == 0 {
 				return .Err(KafkaError.Codec("kafka: empty pipelined Produce response"))
@@ -684,14 +685,14 @@ def KafkaClient {
 		let limit = if maxBytes <= 0 as I32 { self.config.fetchMaxBytes } else { maxBytes }
 		let cid = self.AllocCorrelationId()
 		let req = FetchRequest.Single(topic, partition, offset, self.config.fetchMaxWaitMs, self.config.fetchMinBytes, limit)
-		let frame = match EncodeFetchRequest(5 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeFetchRequestWithError(5 as I16, cid, .Some(self.config.clientId), req) {
 			.Ok(f) => f
-			.Err(e) => return .Err(KafkaError.Codec(e))
+			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match if flatten { DecodeFetchResponse(5 as I16, payload) } else { DecodeFetchResponseBatches(5 as I16, payload) } {
+		let resp = match if flatten { DecodeFetchResponseWithError(5 as I16, payload) } else { DecodeFetchResponseBatchesWithError(5 as I16, payload) } {
 			.Ok(r) => r
-			.Err(e) => return .Err(KafkaError.Codec(e))
+			.Err(e) => return .Err(e)
 		}
 		if !resp.errorCode.IsOk() {
 			return .Err(KafkaError.Protocol(resp.errorCode, "kafka: Fetch failed"))
@@ -711,14 +712,14 @@ def KafkaClient {
 	pub fun FindCoordinator(var self, groupId: String) -> FindCoordinatorResponse ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = FindCoordinatorRequest{ key: groupId; keyType: COORDINATOR_TYPE_GROUP }
-		let frame = match EncodeFindCoordinatorRequest(2 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeFindCoordinatorRequestWithError(2 as I16, cid, .Some(self.config.clientId), req) {
 			.Ok(f) => f
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeFindCoordinatorResponse(2 as I16, payload) {
+		let resp = match DecodeFindCoordinatorResponseWithError(2 as I16, payload) {
 			.Ok(r) => r
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		if !resp.errorCode.IsOk() {
 			let msg = match resp.errorMessage {
@@ -750,14 +751,14 @@ def KafkaClient {
 		}]
 		}]
 		}
-		let frame = match EncodeOffsetCommitRequest(3 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeOffsetCommitRequestWithError(3 as I16, cid, .Some(self.config.clientId), req) {
 			.Ok(f) => f
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeOffsetCommitResponse(3 as I16, payload) {
+		let resp = match DecodeOffsetCommitResponseWithError(3 as I16, payload) {
 			.Ok(r) => r
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		if resp.topics.Len() == 0 || resp.topics[0].partitions.Len() == 0 {
 			return .Err(KafkaError.Client("kafka: empty OffsetCommit response"))
@@ -779,14 +780,14 @@ def KafkaClient {
 			groupId: groupId
 			topics: .Some([OffsetFetchTopicRequest{ name: topic; partitionIndexes: [partition] }])
 		}
-		let frame = match EncodeOffsetFetchRequest(3 as I16, cid, .Some(self.config.clientId), req) {
+		let frame = match EncodeOffsetFetchRequestWithError(3 as I16, cid, .Some(self.config.clientId), req) {
 			.Ok(f) => f
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match DecodeOffsetFetchResponse(3 as I16, payload) {
+		let resp = match DecodeOffsetFetchResponseWithError(3 as I16, payload) {
 			.Ok(r) => r
-			.Err(e) => return .Err(KafkaError.Client(e))
+			.Err(e) => return .Err(e)
 		}
 		if !resp.errorCode.IsOk() {
 			return .Err(KafkaError.Protocol(resp.errorCode, "kafka: OffsetFetch failed for " + groupId))
