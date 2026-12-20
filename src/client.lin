@@ -534,13 +534,13 @@ def KafkaClient {
 			replicaId: -1 as I32
 			isolationLevel: ISOLATION_READ_UNCOMMITTED
 			topics: [ListOffsetTopicRequest{
-			name: topic
-			partitions: [ListOffsetPartitionRequest{
-			partitionIndex: partition
-			currentLeaderEpoch: -1 as I32
-			timestamp: timestamp
-		}]
-		}]
+				name: topic
+				partitions: [ListOffsetPartitionRequest{
+					partitionIndex: partition
+					currentLeaderEpoch: -1 as I32
+					timestamp: timestamp
+				}]
+			}]
 		}
 		let frame = match EncodeListOffsetsRequestWithMaxFrameBytes(2 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f
@@ -598,9 +598,9 @@ def KafkaClient {
 			acks: self.config.acks
 			timeoutMs: self.config.produceTimeoutMs
 			topicData: [ProduceTopicData{
-			name: topic
-			partitions: [ProducePartitionData{ index: partition; records: encodedBatch }]
-		}]
+				name: topic
+				partitions: [ProducePartitionData{ index: partition; records: encodedBatch }]
+			}]
 		}
 		let frame = match EncodeProduceRequestWithMaxFrameBytes(5 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f
@@ -656,9 +656,9 @@ def KafkaClient {
 				acks: self.config.acks
 				timeoutMs: self.config.produceTimeoutMs
 				topicData: [ProduceTopicData{
-				name: item.topic
-				partitions: [ProducePartitionData{ index: item.partition; records: encodedBatch }]
-			}]
+					name: item.topic
+					partitions: [ProducePartitionData{ index: item.partition; records: encodedBatch }]
+				}]
 			}
 			let frame = match EncodeProduceRequestWithMaxFrameBytes(5 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 				.Ok(f) => f
@@ -779,14 +779,14 @@ def KafkaClient {
 			groupInstanceId: .None
 			retentionTimeMs: -1
 			topics: [OffsetCommitTopicRequest{
-			name: topic
-			partitions: [OffsetCommitPartitionRequest{
-			partitionIndex: partition
-			committedOffset: offset
-			committedLeaderEpoch: -1 as I32
-			committedMetadata: metadata
-		}]
-		}]
+				name: topic
+				partitions: [OffsetCommitPartitionRequest{
+					partitionIndex: partition
+					committedOffset: offset
+					committedLeaderEpoch: -1 as I32
+					committedMetadata: metadata
+				}]
+			}]
 		}
 		let frame = match EncodeOffsetCommitRequestWithMaxFrameBytes(3 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(f) => f

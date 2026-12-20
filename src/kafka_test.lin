@@ -629,9 +629,9 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 		acks: ACKS_LEADER
 		timeoutMs: 5000 as I32
 		topicData: [ProduceTopicData{
-		name: "demo"
-		partitions: [ProducePartitionData{ index: 0 as I32; records: batchBytes }]
-	}]
+			name: "demo"
+			partitions: [ProducePartitionData{ index: 0 as I32; records: batchBytes }]
+		}]
 	}
 	match EncodeProduceRequest(5 as I16, 20 as I32, .Some("p"), pReq) {
 		.Ok(frame) => t.Assert(frame.Len() > batchBytes.Len(), "produce frame size")
@@ -719,13 +719,13 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 		replicaId: -1 as I32
 		isolationLevel: ISOLATION_READ_UNCOMMITTED
 		topics: [ListOffsetTopicRequest{
-		name: "demo"
-		partitions: [ListOffsetPartitionRequest{
-		partitionIndex: 0 as I32
-		currentLeaderEpoch: -1 as I32
-		timestamp: OFFSET_LATEST
-	}]
-	}]
+			name: "demo"
+			partitions: [ListOffsetPartitionRequest{
+				partitionIndex: 0 as I32
+				currentLeaderEpoch: -1 as I32
+				timestamp: OFFSET_LATEST
+			}]
+		}]
 	}
 	match EncodeListOffsetsRequest(4 as I16, 22 as I32, .Some("c"), loReq) {
 		.Ok(frame) => t.Assert(frame.Len() > 20, "listOffsets frame")
@@ -820,14 +820,14 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 		groupInstanceId: .None
 		retentionTimeMs: -1
 		topics: [OffsetCommitTopicRequest{
-		name: "demo"
-		partitions: [OffsetCommitPartitionRequest{
-		partitionIndex: 0 as I32
-		committedOffset: 43
-		committedLeaderEpoch: -1 as I32
-		committedMetadata: .Some("checkpoint")
-	}]
-	}]
+			name: "demo"
+			partitions: [OffsetCommitPartitionRequest{
+				partitionIndex: 0 as I32
+				committedOffset: 43
+				committedLeaderEpoch: -1 as I32
+				committedMetadata: .Some("checkpoint")
+			}]
+		}]
 	}
 	match EncodeOffsetCommitRequest(3 as I16, 26 as I32, .Some("g"), ocReq) {
 		.Ok(f) => t.Assert(f.Len() > 25, "OffsetCommit v3 frame")
@@ -1475,9 +1475,9 @@ fun BenchKafkaProduceSendRecv64KB(b: ^testing.Bench) {
 		acks: ACKS_LEADER
 		timeoutMs: 5000 as I32
 		topicData: [ProduceTopicData{
-		name: "bench"
-		partitions: [ProducePartitionData{ index: 0 as I32; records: batchBytes }]
-	}]
+			name: "bench"
+			partitions: [ProducePartitionData{ index: 0 as I32; records: batchBytes }]
+		}]
 	}
 	let emptyFrame: List[U8] = []
 	let sampleFrame = match EncodeProduceRequestWithError(5 as I16, 77 as I32, .Some("lin-kafka"), req) {
