@@ -342,6 +342,12 @@ def RecordBatch {
 /// Validates `magic == 2` and verifies the CRC32C checksum over `attributes..batchEnd`.
 /// Returns `.(batch, bytesConsumed)`.
 pub fun DecodeRecordBatchAt(buf: List[U8], start: I64) -> struct(RecordBatch, I64) ! String {
+	if start < 0 || start > buf.Len() {
+		return .Err("kafka record batch: invalid start offset " + I64ToString(start) + " for buffer length " + I64ToString(buf.Len()))
+	}
+	if buf.Len() - start > DEFAULT_MAX_FRAME_BYTES {
+		return .Err("kafka record batch: buffer size " + I64ToString(buf.Len() - start) + " exceeds max " + I64ToString(DEFAULT_MAX_FRAME_BYTES) + " bytes")
+	}
 	if buf.Len() - start < RECORD_BATCH_HEADER_SIZE {
 		return .Err("kafka record batch: buffer too short for RecordBatch v2 header")
 	}
@@ -350,6 +356,9 @@ pub fun DecodeRecordBatchAt(buf: List[U8], start: I64) -> struct(RecordBatch, I6
 	let batchLength = try r.ReadI32() as I64
 	if batchLength < 49 {
 		return .Err("kafka record batch: invalid batchLength " + I64ToString(batchLength))
+	}
+	if batchLength > DEFAULT_MAX_FRAME_BYTES {
+		return .Err("kafka record batch: batchLength " + I64ToString(batchLength) + " exceeds max " + I64ToString(DEFAULT_MAX_FRAME_BYTES) + " bytes")
 	}
 	let totalBatchSize = 12 + batchLength
 	if buf.Len() - start < totalBatchSize {
@@ -474,6 +483,22 @@ pub fun DecodeRecordBatch(buf: List[U8]) -> RecordBatch ! String {
 	.Ok(pair.0)
 }
 
+/// Structured-error variant of `DecodeRecordBatchAt` preserving `KafkaErrorCode.CorruptMessage`.
+pub fun DecodeRecordBatchAtWithError(buf: List[U8], start: I64) -> struct(RecordBatch, I64) ! KafkaError {
+	match DecodeRecordBatchAt(buf, start) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `DecodeRecordBatch` preserving `KafkaErrorCode.CorruptMessage`.
+pub fun DecodeRecordBatchWithError(buf: List[U8]) -> RecordBatch ! KafkaError {
+	match DecodeRecordBatch(buf) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
 /// Decodes all consecutive complete RecordBatch v2 batches from a Fetch response's
 /// `records` byte buffer.
 ///
@@ -481,6 +506,7 @@ pub fun DecodeRecordBatch(buf: List[U8]) -> RecordBatch ! String {
 /// any trailing incomplete batch is safely ignored once at least one batch or
 /// fewer than `12 + batchLength` bytes remain.
 pub fun DecodeRecordBatches(buf: List[U8]) -> List[RecordBatch] ! String {
+	try ValidateKafkaMessageSize(buf, DEFAULT_MAX_FRAME_BYTES)
 	let out: List[RecordBatch] = []
 	var pos: I64 = 0
 	for pos < buf.Len() {
@@ -503,4 +529,12 @@ pub fun DecodeRecordBatches(buf: List[U8]) -> List[RecordBatch] ! String {
 		pos += pair.1
 	}
 	.Ok(out)
+}
+
+/// Structured-error variant of `DecodeRecordBatches` preserving `KafkaErrorCode.CorruptMessage`.
+pub fun DecodeRecordBatchesWithError(buf: List[U8]) -> List[RecordBatch] ! KafkaError {
+	match DecodeRecordBatches(buf) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
 }

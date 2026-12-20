@@ -27,6 +27,9 @@ pub struct KafkaConfig {
 	pub readTimeoutMs: I64
 	/// Socket write timeout in ms. `0` inherits `readTimeoutMs` (keeps old struct literals valid).
 	pub writeTimeoutMs: I64 = 0
+	/// Maximum accepted/emitted Kafka frame payload size in bytes.
+	/// `0` falls back to `DEFAULT_MAX_FRAME_BYTES` (keeps old struct literals valid).
+	pub maxFrameBytes: I64 = 0
 	pub acks: I16
 	pub produceTimeoutMs: I32
 	pub fetchMaxWaitMs: I32
@@ -54,6 +57,7 @@ def KafkaConfig {
 			connectTimeoutMs: DEFAULT_CONNECT_TIMEOUT_MS
 			readTimeoutMs: DEFAULT_READ_TIMEOUT_MS
 			writeTimeoutMs: DEFAULT_WRITE_TIMEOUT_MS
+			maxFrameBytes: DEFAULT_MAX_FRAME_BYTES
 			acks: ACKS_LEADER
 			produceTimeoutMs: DEFAULT_PRODUCE_TIMEOUT_MS
 			fetchMaxWaitMs: DEFAULT_FETCH_MAX_WAIT_MS
@@ -106,6 +110,20 @@ def KafkaConfig {
 		var copy = self
 		copy.writeTimeoutMs = writeTimeoutMs
 		copy
+	}
+
+	/// Returns a copy with a custom maximum Kafka frame payload size in bytes.
+	pub fun WithMaxFrameBytes(self, maxFrameBytes: I64) -> KafkaConfig {
+		var copy = self
+		copy.maxFrameBytes = maxFrameBytes
+		copy
+	}
+
+	/// Returns the effective maximum frame payload size (`maxFrameBytes <= 0` uses
+	/// `DEFAULT_MAX_FRAME_BYTES`).
+	pub fun EffectiveMaxFrameBytes(self) -> I64 {
+		if self.maxFrameBytes <= 0 { return DEFAULT_MAX_FRAME_BYTES }
+		self.maxFrameBytes
 	}
 }
 
@@ -285,6 +303,13 @@ def KafkaClient {
 
 	fun WriteFrame(var self, frame: List[U8]) -> Unit ! KafkaError {
 		if self.closed { return .Err(KafkaError.Transport("kafka: client is closed")) }
+		if frame.Len() < 4 {
+			return .Err(KafkaError.Codec("kafka wire: frame too short for length prefix (" + I64ToString(frame.Len()) + " bytes)"))
+		}
+		match ValidateKafkaFrameLength(frame.Len() - 4, self.config.EffectiveMaxFrameBytes()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(KafkaError.Codec("outgoing " + e))
+		}
 		if let .Err(e) = SendAllKafka(self.stream, frame) {
 			self.Close()
 			return .Err(e)
@@ -295,11 +320,11 @@ def KafkaClient {
 	fun ReadFrame(var self) -> List[U8] ! KafkaError {
 		if self.closed { return .Err(KafkaError.Transport("kafka: client is closed")) }
 		for {
-			let unframed = match UnframeKafkaPacket(self.readBuf, self.readPos) {
+			let unframed = match UnframeKafkaPacketWithError(self.readBuf, self.readPos, self.config.EffectiveMaxFrameBytes()) {
 				.Ok(v) => v
 				.Err(e) => {
 					self.Close()
-					return .Err(KafkaError.Codec(e))
+					return .Err(e)
 				}
 			}
 			match unframed {

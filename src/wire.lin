@@ -734,7 +734,36 @@ def WireReader {
 
 // --- Length-Prefixed Packet Framing ---
 
+/// Default maximum Kafka frame/message payload size in bytes (100 MiB),
+/// matching Apache Kafka's default `socket.request.max.bytes`.
+pub const DEFAULT_MAX_FRAME_BYTES: I64 = 104857600
+
+/// Validates a Kafka frame payload length against `maxBytes` (`<= 0` falls back to
+/// `DEFAULT_MAX_FRAME_BYTES`). Rejects negative and oversized lengths.
+pub fun ValidateKafkaFrameLength(frameLen: I64, maxBytes: I64) -> Unit ! String {
+	if frameLen < 0 {
+		return .Err("kafka wire: negative frame size " + I64ToString(frameLen))
+	}
+	let limit = if maxBytes <= 0 { DEFAULT_MAX_FRAME_BYTES } else { maxBytes }
+	if frameLen > limit {
+		return .Err("kafka wire: frame size " + I64ToString(frameLen) + " exceeds max " + I64ToString(limit) + " bytes")
+	}
+	.Ok(.())
+}
+
+/// Validates an unframed Kafka protocol message payload against `maxBytes` (`<= 0` falls back to
+/// `DEFAULT_MAX_FRAME_BYTES`) before decoding.
+pub fun ValidateKafkaMessageSize(payload: List[U8], maxBytes: I64) -> Unit ! String {
+	let limit = if maxBytes <= 0 { DEFAULT_MAX_FRAME_BYTES } else { maxBytes }
+	if payload.Len() > limit {
+		return .Err("kafka wire: message size " + I64ToString(payload.Len()) + " exceeds max " + I64ToString(limit) + " bytes")
+	}
+	.Ok(.())
+}
+
 /// Wraps a Kafka request/response payload with its 4-byte big-endian size prefix.
+///
+/// Legacy helper without a size limit; prefer `FrameKafkaPacketWithLimit` for untrusted payloads.
 pub fun FrameKafkaPacket(payload: List[U8]) -> List[U8] {
 	var w = WireWriter.New()
 	w.WriteI32(payload.Len() as I32)
@@ -742,17 +771,57 @@ pub fun FrameKafkaPacket(payload: List[U8]) -> List[U8] {
 	w.Bytes()
 }
 
+/// Frames `payload` with a 4-byte big-endian size prefix, rejecting payloads larger than
+/// `maxFrameBytes` (`<= 0` uses `DEFAULT_MAX_FRAME_BYTES`) with `KafkaErrorCode.CorruptMessage`
+/// before allocating the framed copy.
+pub fun FrameKafkaPacketWithLimit(payload: List[U8], maxFrameBytes: I64) -> List[U8] ! KafkaError {
+	match ValidateKafkaFrameLength(payload.Len() as I64, maxFrameBytes) {
+		.Ok(_) => .Ok(FrameKafkaPacket(payload))
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Finalizes a framed `WireWriter` (`NewFramed()`) after checking the payload size against
+/// `DEFAULT_MAX_FRAME_BYTES`.
+pub fun FinishKafkaFrame(var w: WireWriter) -> List[U8] ! String {
+	try ValidateKafkaFrameLength(w.Len() - 4, DEFAULT_MAX_FRAME_BYTES)
+	.Ok(w.FinishFramed())
+}
+
 /// Attempts to decode one length-prefixed Kafka frame starting at `buf[off..]`.
+///
+/// Legacy helper using `DEFAULT_MAX_FRAME_BYTES` and returning `! String`; prefer
+/// `UnframeKafkaPacketWithError` for a structured `KafkaError` (`.CorruptMessage`).
 ///
 /// Returns `.Ok(.None)` if more bytes are needed from the transport,
 /// or `.Ok(.Some(.(payload, bytesConsumed)))` when a complete frame is available.
 pub fun UnframeKafkaPacket(buf: List[U8], off: I64) -> ?struct(List[U8], I64) ! String {
+	match UnframeKafkaPacketWithError(buf, off, DEFAULT_MAX_FRAME_BYTES) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(e.message)
+	}
+}
+
+/// Structured-error variant of `UnframeKafkaPacket` accepting an explicit `maxFrameBytes`
+/// (`<= 0` falls back to `DEFAULT_MAX_FRAME_BYTES`).
+///
+/// Rejects invalid offsets, negative lengths, and oversized frame lengths with
+/// `KafkaError.Codec` (`KafkaErrorCode.CorruptMessage`) before slicing or allocating payload bytes.
+/// Returns `.Ok(.None)` when more transport bytes are needed for an otherwise valid frame.
+pub fun UnframeKafkaPacketWithError(buf: List[U8], off: I64, maxFrameBytes: I64) -> ?struct(List[U8], I64) ! KafkaError {
+	if off < 0 || off > buf.Len() {
+		return .Err(KafkaError.Codec("kafka wire: invalid frame offset " + I64ToString(off) + " for buffer length " + I64ToString(buf.Len())))
+	}
 	let avail = buf.Len() - off
 	if avail < 4 { return .Ok(.None) }
 	var r = WireReader.FromRange(buf, off, off + 4)
-	let frameLen = try r.ReadI32() as I64
-	if frameLen < 0 {
-		return .Err("kafka wire: negative frame size " + I64ToString(frameLen))
+	let frameLen = match r.ReadI32() {
+		.Ok(v) => v as I64
+		.Err(e) => return .Err(KafkaError.Codec(e))
+	}
+	match ValidateKafkaFrameLength(frameLen, maxFrameBytes) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(KafkaError.Codec(e))
 	}
 	if avail < 4 + frameLen { return .Ok(.None) }
 	let payload = SliceBytes(buf, off + 4, off + 4 + frameLen)

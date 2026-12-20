@@ -135,6 +135,12 @@ LIN_KAFKA_TEST_ADDR=127.0.0.1:19092 lin test --no-cache -v
 docker rm -f redpanda-test
 ```
 
+## Error Handling & Frame Size Limits
+
+- **Structured errors**: `KafkaError` carries a `KafkaErrorCode` and `isProtocolError` flag. `ErrorCode()` returns `?KafkaErrorCode` — `.None` when the code is success/absent (never `.Some(.None)`), `.Some(code)` for broker protocol errors and unknown server codes (`KafkaErrorCode.Unknown(code)`).
+- **Structured protocol variants**: The legacy protocol/wire exports (`Encode*`/`Decode*`, `DecodeRecordBatch*`, `UnframeKafkaPacket`) remain `! String` for source compatibility. All client/internal paths use the additive `*WithError` variants (`Encode*WithError`, `Decode*WithError`, `DecodeRecordBatch*WithError`, `UnframeKafkaPacketWithError`), which return `KafkaError` with `KafkaErrorCode.CorruptMessage` (`isProtocolError == false`) for codec, version, truncated, negative, or oversized-frame failures.
+- **Frame size limit**: `DEFAULT_MAX_FRAME_BYTES` is `104857600` bytes (100 MiB, matching Kafka's default `socket.request.max.bytes`). `KafkaConfig.maxFrameBytes` configures the limit per client (`WithMaxFrameBytes(...)`; `0` falls back to the default for struct-literal compatibility, see `EffectiveMaxFrameBytes()`). Outgoing frames are checked before writing, incoming frames are rejected before slicing/allocating payload bytes, and protocol/RecordBatch decoders validate message and batch lengths (`ValidateKafkaFrameLength`, `ValidateKafkaMessageSize`, `FrameKafkaPacketWithLimit`).
+
 ## Known Limitations
 
 - **Connect timeout**: `std.net.TcpStream.Connect` does not yet expose a connect-phase deadline; `KafkaConfig.connectTimeoutMs` is retained for forward compatibility while `readTimeoutMs` and `writeTimeoutMs` configure socket read and write timeouts.

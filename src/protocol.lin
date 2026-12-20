@@ -149,11 +149,12 @@ pub fun EncodeApiVersionsRequest(apiVersion: I16, correlationId: I32, clientId: 
 		w.WriteCompactString(req.clientSoftwareVersion)
 		w.WriteEmptyTaggedFields()
 	}
-	.Ok(w.FinishFramed())
+	FinishKafkaFrame(var w)
 }
 
 /// Decodes an `ApiVersions` response body (including ResponseHeader v0) from unframed payload bytes.
 pub fun DecodeApiVersionsResponse(apiVersion: I16, payload: List[U8]) -> ApiVersionsResponse ! String {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
 	if apiVersion < 0 as I16 || apiVersion > 3 as I16 {
 		return .Err("kafka: unsupported ApiVersions response version " + I64ToString(apiVersion as I64))
 	}
@@ -332,7 +333,7 @@ pub fun EncodeMetadataRequest(apiVersion: I16, correlationId: I32, clientId: ?St
 			w.WriteBool(req.allowAutoTopicCreation)
 		}
 	}
-	.Ok(w.FinishFramed())
+	FinishKafkaFrame(var w)
 }
 
 fun ReadI32List(var r: WireReader, flexible: Bool) -> List[I32] ! String {
@@ -348,6 +349,7 @@ fun ReadI32List(var r: WireReader, flexible: Bool) -> List[I32] ! String {
 
 /// Decodes a `Metadata` response (v1, v4, or v9) from unframed payload bytes.
 pub fun DecodeMetadataResponse(apiVersion: I16, payload: List[U8]) -> MetadataResponse ! String {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
 	if apiVersion != 1 as I16 && apiVersion != 4 as I16 && apiVersion != 9 as I16 {
 		return .Err("kafka: unsupported Metadata version " + I64ToString(apiVersion as I64) + " (supported: 1, 4, 9)")
 	}
@@ -569,11 +571,12 @@ pub fun EncodeCreateTopicsRequest(apiVersion: I16, correlationId: I32, clientId:
 	if apiVersion >= 1 as I16 {
 		w.WriteBool(req.validateOnly)
 	}
-	.Ok(w.FinishFramed())
+	FinishKafkaFrame(var w)
 }
 
 /// Decodes a `CreateTopics` response (v0 or v3) from unframed payload bytes.
 pub fun DecodeCreateTopicsResponse(apiVersion: I16, payload: List[U8]) -> CreateTopicsResponse ! String {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
 	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
 		return .Err("kafka: unsupported CreateTopics version " + I64ToString(apiVersion as I64) + " (supported: 0, 3)")
 	}
@@ -641,11 +644,12 @@ pub fun EncodeDeleteTopicsRequest(apiVersion: I16, correlationId: I32, clientId:
 		i += 1
 	}
 	w.WriteI32(req.timeoutMs)
-	.Ok(w.FinishFramed())
+	FinishKafkaFrame(var w)
 }
 
 /// Decodes a `DeleteTopics` response (v0 or v3) from unframed payload bytes.
 pub fun DecodeDeleteTopicsResponse(apiVersion: I16, payload: List[U8]) -> DeleteTopicsResponse ! String {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
 	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
 		return .Err("kafka: unsupported DeleteTopics version " + I64ToString(apiVersion as I64) + " (supported: 0, 3)")
 	}
@@ -748,11 +752,12 @@ pub fun EncodeProduceRequest(apiVersion: I16, correlationId: I32, clientId: ?Str
 		}
 		ti += 1
 	}
-	.Ok(w.FinishFramed())
+	FinishKafkaFrame(var w)
 }
 
 /// Decodes a `Produce` response (v3–v7) from unframed payload bytes.
 pub fun DecodeProduceResponse(apiVersion: I16, payload: List[U8]) -> ProduceResponse ! String {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
 	if apiVersion < 3 as I16 || apiVersion > 7 as I16 {
 		return .Err("kafka: unsupported Produce version " + I64ToString(apiVersion as I64) + " (supported: 3..7)")
 	}
@@ -946,7 +951,7 @@ pub fun EncodeFetchRequest(apiVersion: I16, correlationId: I32, clientId: ?Strin
 		w.WriteString(req.rackId)
 	}
 
-	.Ok(w.FinishFramed())
+	FinishKafkaFrame(var w)
 }
 
 /// Streams all non-control records from `part.batches` without allocating a flattened `List[Record]`.
@@ -966,6 +971,7 @@ pub fun ForEachFetchRecord(part: FetchPartitionResult, cb: (Record) -> Unit) {
 }
 
 fun DecodeFetchResponseInternal(apiVersion: I16, payload: List[U8], flattenRecords: Bool) -> FetchResponse ! String {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
 	if apiVersion < 4 as I16 || apiVersion > 11 as I16 {
 		return .Err("kafka: unsupported Fetch version " + I64ToString(apiVersion as I64) + " (supported: 4..11)")
 	}
@@ -1165,11 +1171,12 @@ pub fun EncodeListOffsetsRequest(apiVersion: I16, correlationId: I32, clientId: 
 		ti += 1
 	}
 
-	.Ok(w.FinishFramed())
+	FinishKafkaFrame(var w)
 }
 
 /// Decodes a `ListOffsets` response (v1–v5) from unframed payload bytes.
 pub fun DecodeListOffsetsResponse(apiVersion: I16, payload: List[U8]) -> ListOffsetsResponse ! String {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
 	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
 		return .Err("kafka: unsupported ListOffsets version " + I64ToString(apiVersion as I64) + " (supported: 1..5)")
 	}
@@ -1252,11 +1259,12 @@ pub fun EncodeFindCoordinatorRequest(apiVersion: I16, correlationId: I32, client
 	if apiVersion >= 1 as I16 {
 		w.WriteI8(req.keyType)
 	}
-	.Ok(w.FinishFramed())
+	FinishKafkaFrame(var w)
 }
 
 /// Decodes a `FindCoordinator` response (v0–v2) from unframed payload bytes.
 pub fun DecodeFindCoordinatorResponse(apiVersion: I16, payload: List[U8]) -> FindCoordinatorResponse ! String {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
 	if apiVersion < 0 as I16 || apiVersion > 2 as I16 {
 		return .Err("kafka: unsupported FindCoordinator version " + I64ToString(apiVersion as I64) + " (supported: 0..2)")
 	}
@@ -1369,11 +1377,12 @@ pub fun EncodeOffsetCommitRequest(apiVersion: I16, correlationId: I32, clientId:
 		ti += 1
 	}
 
-	.Ok(w.FinishFramed())
+	FinishKafkaFrame(var w)
 }
 
 /// Decodes an `OffsetCommit` response (v2–v7) from unframed payload bytes.
 pub fun DecodeOffsetCommitResponse(apiVersion: I16, payload: List[U8]) -> OffsetCommitResponse ! String {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
 	if apiVersion < 2 as I16 || apiVersion > 7 as I16 {
 		return .Err("kafka: unsupported OffsetCommit version " + I64ToString(apiVersion as I64) + " (supported: 2..7)")
 	}
@@ -1481,11 +1490,12 @@ pub fun EncodeOffsetFetchRequest(apiVersion: I16, correlationId: I32, clientId: 
 		}
 	}
 
-	.Ok(w.FinishFramed())
+	FinishKafkaFrame(var w)
 }
 
 /// Decodes an `OffsetFetch` response (v1–v5) from unframed payload bytes.
 pub fun DecodeOffsetFetchResponse(apiVersion: I16, payload: List[U8]) -> OffsetFetchResponse ! String {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
 	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
 		return .Err("kafka: unsupported OffsetFetch version " + I64ToString(apiVersion as I64) + " (supported: 1..5)")
 	}

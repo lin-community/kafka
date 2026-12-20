@@ -443,10 +443,11 @@ def KafkaError {
 		KafkaError{ code: .NetworkException; message: message; isProtocolError: false }
 	}
 
-	/// Returns the structured broker `KafkaErrorCode` if this error carries one, or `.None`.
+	/// Returns the structured broker `KafkaErrorCode` if this error carries a non-success code,
+	/// or `.None` when the code is `.None`/ok (never `.Some(.None)`).
 	pub fun ErrorCode(self) -> ?KafkaErrorCode {
-		if self.isProtocolError || !self.code.IsOk() { return .Some(self.code) }
-		.None
+		if self.code.IsOk() { return .None }
+		.Some(self.code)
 	}
 
 	/// Returns `true` if this error represents a retriable Kafka error code.
