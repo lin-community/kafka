@@ -179,17 +179,9 @@ fun SendAllKafka(stream: net.TcpStream, bytes: List[U8]) -> Unit ! KafkaError {
 	for pos < total {
 		let end = if pos + KAFKA_SEND_CHUNK_SIZE < total { pos + KAFKA_SEND_CHUNK_SIZE } else { total }
 		let chunk = BytesToStringRange(bytes, pos, end)
-		var off: I64 = 0
-		for off < chunk.Len() {
-			let piece = if off == 0 { chunk } else { chunk.Slice(off, chunk.Len()) }
-			let sent = match stream.Send(piece) {
-				.Ok(n) => n
-				.Err(e) => return .Err(KafkaError.Transport("kafka: tcp send failed: " + e))
-			}
-			if sent <= 0 {
-				return .Err(KafkaError.Transport("kafka: socket closed during write"))
-			}
-			off += sent
+		match stream.SendAll(chunk) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(KafkaError.Transport("kafka: tcp send failed: " + e))
 		}
 		pos = end
 	}
@@ -240,6 +232,7 @@ def KafkaClient {
 			.Ok(s) => s
 			.Err(e) => return .Err(KafkaError.Client("kafka: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e))
 		}
+		_ = stream.SetNoDelay(true)
 		if config.readTimeoutMs > 0 {
 			stream.SetReadTimeoutMs(config.readTimeoutMs)
 		}
@@ -296,7 +289,9 @@ def KafkaClient {
 			return
 		}
 		if self.readPos >= READ_BUF_COMPACT_THRESHOLD && self.readPos * 2 >= self.readBuf.Len() {
-			self.readBuf = SliceBytes(self.readBuf, self.readPos, self.readBuf.Len())
+			let next = List[U8].WithCapacity(rem)
+			next.AppendSlice(self.readBuf[self.readPos..self.readBuf.Len()])
+			self.readBuf = next
 			self.readPos = 0
 		}
 	}
@@ -392,7 +387,7 @@ def KafkaClient {
 			try self.WriteFrame(frames[i])
 			i += 1
 		}
-		let payloads: List[List[U8]] = []
+		let payloads = List[List[U8]].WithCapacity(expectedCorrelationIds.Len())
 		i = 0
 		for i < expectedCorrelationIds.Len() {
 			let payload = try self.ReadFrame()
@@ -640,8 +635,8 @@ def KafkaClient {
 			return .Ok(empty)
 		}
 		let nowMs = time.SystemTime.Now().UnixMillis()
-		let frames: List[List[U8]] = []
-		let cids: List[I32] = []
+		let frames = List[List[U8]].WithCapacity(items.Len())
+		let cids = List[I32].WithCapacity(items.Len())
 		var i: I64 = 0
 		for i < items.Len() {
 			let item = items[i]
@@ -670,7 +665,7 @@ def KafkaClient {
 		}
 
 		if self.config.acks == ACKS_NONE {
-			let results: List[ProducePartitionResult] = []
+			let results = List[ProducePartitionResult].WithCapacity(frames.Len())
 			i = 0
 			for i < frames.Len() {
 				try self.WriteFrame(frames[i])
@@ -687,7 +682,7 @@ def KafkaClient {
 		}
 
 		let payloads = try self.RoundTripPipeline(frames, cids)
-		let results: List[ProducePartitionResult] = []
+		let results = List[ProducePartitionResult].WithCapacity(payloads.Len())
 		i = 0
 		for i < payloads.Len() {
 			let resp = match DecodeProduceResponseWithMaxFrameBytes(5 as I16, payloads[i], self.config.EffectiveMaxFrameBytes()) {
@@ -901,14 +896,14 @@ def Producer {
 
 	/// Pipelines multiple record batches in flight to `defaultTopic` on `partition`, returning each batch's base offset.
 	pub fun SendPipelined(var self, partition: I32, batches: List[List[Record]]) -> List[I64] ! KafkaError {
-		let items: List[ProduceItem] = []
+		let items = List[ProduceItem].WithCapacity(batches.Len())
 		var i: I64 = 0
 		for i < batches.Len() {
 			items.Push(ProduceItem.New(self.defaultTopic, partition, batches[i]))
 			i += 1
 		}
 		let parts = try self.client.ProducePipelined(items)
-		let offsets: List[I64] = []
+		let offsets = List[I64].WithCapacity(parts.Len())
 		i = 0
 		for i < parts.Len() {
 			offsets.Push(parts[i].baseOffset)
@@ -1023,7 +1018,7 @@ def Consumer {
 
 	pub fun Poll(var self) -> List[Record] ! KafkaError {
 		let part = try self.client.Fetch(self.topic, self.partition, self.nextOffset, self.maxBytes)
-		let delivered: List[Record] = []
+		let delivered = List[Record].WithCapacity(part.records.Len())
 		var i: I64 = 0
 		for i < part.records.Len() {
 			let rec = part.records[i]

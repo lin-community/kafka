@@ -1349,6 +1349,96 @@ fun TestLoopbackOutgoingFramePrefixValidation(t: ^testing.Test) {
 	listener.Close()
 }
 
+@Test
+fun TestLoopbackReadBufCompactionAndLargeFrames(t: ^testing.Test) {
+	// Server pre-sends many large ApiVersions v3 response frames in one stream so
+	// the client readBuf advances readPos across many frames and compacts repeatedly.
+	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e)
+			return
+		}
+	}
+	let port = listener.Port()
+	let responseCount: I64 = 48
+	let apiCount: I64 = 700
+	let srvTask = spawn {
+		if let .Ok(s) = listener.Accept() {
+			var st = s
+			let all = List[U8].WithCapacity(responseCount * (apiCount * 7 + 32))
+			var ri: I64 = 0
+			for ri < responseCount {
+				var w = WireWriter.NewFramedWithCapacity(apiCount * 7 + 32)
+				ResponseHeader.New((ri + 1) as I32).EncodeTo(var w, 0 as I16)
+				w.WriteI16(0 as I16)
+				w.WriteCompactArrayLen(apiCount)
+				var ai: I64 = 0
+				for ai < apiCount {
+					w.WriteI16((ai % 300) as I16)
+					w.WriteI16(0 as I16)
+					w.WriteI16(7 as I16)
+					w.WriteEmptyTaggedFields()
+					ai += 1
+				}
+				w.WriteI32(0 as I32)
+				w.WriteEmptyTaggedFields()
+				all.AppendAll(w.FinishFramed())
+				ri += 1
+			}
+			if let .Err(_) = SendAllKafka(st, all) {
+				st.Close()
+				return 0
+			}
+			st.SetReadTimeoutMs(3000)
+			for {
+				match st.Recv(4096) {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 {
+							st.Close()
+							return 0
+						}
+					}
+					.Err(_) => {
+						st.Close()
+						return 0
+					}
+				}
+			}
+		}
+		0
+	}
+
+	let cfg = KafkaConfig.New("127.0.0.1", port).WithReadTimeoutMs(5000).WithWriteTimeoutMs(5000).WithMaxFrameBytes(1024 * 1024)
+	var client = match KafkaClient.ConnectConfig(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectConfig failed: " + e.ToString())
+			_ = srvTask.Join()
+			listener.Close()
+			return
+		}
+	}
+	var i: I64 = 0
+	for i < responseCount {
+		match client.ApiVersions() {
+			.Ok(resp) => {
+				t.Equal(resp.correlationId, (i + 1) as I32)
+				t.Equal(resp.apiKeys.Len(), apiCount)
+				t.Equal(resp.apiKeys[i % apiCount].minVersion, 0 as I16)
+			}
+			.Err(e) => {
+				t.Fail("ApiVersions #" + I64ToString(i) + " failed: " + e.ToString())
+				i = responseCount
+			}
+		}
+		i += 1
+	}
+	client.Close()
+	_ = srvTask.Join()
+	listener.Close()
+}
+
 // --- Optional Live Kafka / Redpanda Integration Test (guarded by LIN_KAFKA_TEST_ADDR) ---
 
 @Test

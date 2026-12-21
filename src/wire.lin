@@ -8,48 +8,43 @@ import std.strings
 
 // --- Byte / String Conversion Utilities ---
 
-/// Appends raw UTF-8 bytes of `s` directly into `dst`.
-/// NOTE(lin): `List[T]` has no reserve/bulk-append API (LIN_ISSUES #ISSUE-019), so this loop
-/// remains the only pure-Lin way to append into an existing `List[U8]`.
+/// Appends raw UTF-8 bytes of `s` directly into `dst` using bulk slice append.
 pub fun AppendStringBytes(dst: List[U8], s: String) {
 	let n = s.Len()
-	var i: I64 = 0
-	for i < n {
-		dst.Push(s.ByteAt(i))
-		i += 1
+	if n > 0 {
+		dst.Reserve(n)
+		dst.AppendSlice(s.Bytes())
 	}
 }
 
-/// Appends `src[start..end]` directly into `dst`.
-/// NOTE(lin): still bytewise pending `List[T]` bulk append (LIN_ISSUES #ISSUE-019).
+/// Appends `src[start..end]` directly into `dst` using bulk slice append.
 pub fun AppendBytesRange(dst: List[U8], src: List[U8], start: I64, end: I64) {
-	var i = if start < 0 { 0 } else { start }
+	let i = if start < 0 { 0 } else { start }
 	let limit = if end > src.Len() { src.Len() } else { end }
-	for i < limit {
-		dst.Push(src[i])
-		i += 1
+	if limit > i {
+		dst.Reserve(limit - i)
+		dst.AppendSlice(src[i..limit])
 	}
 }
 
 /// Converts a UTF-8 `String` into a `List[U8]` of its raw bytes.
 pub fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	AppendStringBytes(out, s)
+	let n = s.Len()
+	if n <= 0 {
+		let empty: List[U8] = []
+		return empty
+	}
+	let out = List[U8].WithCapacity(n)
+	out.AppendSlice(s.Bytes())
 	out
 }
 
 /// Converts `bytes[start..end]` into a `String` containing the exact raw bytes.
-/// NOTE(lin): kept bytewise for 0.18 compatibility (`String.FromBytes` is 0.20+ only) and
-/// because `List[T]` lacks bulk append/reserve (LIN_ISSUES #ISSUE-019).
 pub fun BytesToStringRange(bytes: List[U8], start: I64, end: I64) -> String {
-	let sb = StringBuilder.New()
-	var i = if start < 0 { 0 } else { start }
+	let i = if start < 0 { 0 } else { start }
 	let limit = if end > bytes.Len() { bytes.Len() } else { end }
-	for i < limit {
-		sb.AppendByte(bytes[i])
-		i += 1
-	}
-	sb.Build()
+	if limit <= i { return "" }
+	String.FromBytes(bytes[i..limit])
 }
 
 /// Converts a `List[U8]` into a `String` containing the exact raw bytes.
@@ -71,8 +66,14 @@ pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
 
 /// Returns a newly allocated slice of `buf[start..end]`, clamped to bounds.
 pub fun SliceBytes(buf: List[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
-	AppendBytesRange(out, buf, start, end)
+	let i = if start < 0 { 0 } else { start }
+	let limit = if end > buf.Len() { buf.Len() } else { end }
+	if limit <= i {
+		let empty: List[U8] = []
+		return empty
+	}
+	let out = List[U8].WithCapacity(limit - i)
+	out.AppendSlice(buf[i..limit])
 	out
 }
 
@@ -179,10 +180,24 @@ def WireWriter {
 		WireWriter{ buf: buf }
 	}
 
+	/// Creates a new `WireWriter` with preallocated byte capacity.
+	pub fun NewWithCapacity(cap: I64) -> WireWriter {
+		let n = if cap > 0 { cap } else { 0 }
+		let buf = List[U8].WithCapacity(n)
+		WireWriter{ buf: buf }
+	}
+
 	/// Creates a `WireWriter` with a 4-byte length-prefix placeholder reserved at offset 0.
 	/// Call `FinishFramed()` after writing the payload to backfill the big-endian length in place.
 	pub fun NewFramed() -> WireWriter {
 		var w = WireWriter.New()
+		w.WriteI32(0 as I32)
+		w
+	}
+
+	/// Creates a framed `WireWriter` with preallocated byte capacity (including the 4-byte prefix).
+	pub fun NewFramedWithCapacity(cap: I64) -> WireWriter {
+		var w = WireWriter.NewWithCapacity(if cap < 4 { 4 } else { cap })
 		w.WriteI32(0 as I32)
 		w
 	}
@@ -560,16 +575,11 @@ def WireReader {
 	pub fun ReadRawString(var self, n: I64) -> String ! String {
 		if n < 0 { return .Err("kafka wire: negative string length " + I64ToString(n)) }
 		try self.Ensure(n)
-		// Kept bytewise for 0.18 compatibility (`String.FromBytes` is 0.20+ only).
-		let sb = StringBuilder.New()
-		var i = self.pos
-		let limit = self.pos + n
-		for i < limit {
-			sb.AppendByte(self.buf[i])
-			i += 1
-		}
+		let start = self.pos
+		let limit = start + n
 		self.pos = limit
-		.Ok(sb.Build())
+		if n == 0 { return .Ok("") }
+		.Ok(String.FromBytes(self.buf[start..limit]))
 	}
 
 	/// Reads an unsigned 32-bit base-128 varint (`UNSIGNED_VARINT`).

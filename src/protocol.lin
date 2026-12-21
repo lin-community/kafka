@@ -43,6 +43,18 @@ pub const ISOLATION_READ_COMMITTED: I8 = 1 as I8
 pub const COORDINATOR_TYPE_GROUP: I8 = 0 as I8
 pub const COORDINATOR_TYPE_TRANSACTION: I8 = 1 as I8
 
+/// Returns a safe preallocation hint for decoded arrays: never exceeds the
+/// item count and is bounded by the remaining unread bytes / minimum item size.
+fun DecodeCapacity(count: I64, remaining: I64, minItemBytes: I64) -> I64 {
+	if count <= 0 || remaining <= 0 || minItemBytes <= 0 { return 0 }
+	let maxByBytes = remaining / minItemBytes
+	if count <= maxByBytes {
+		count
+	} else {
+		maxByBytes
+	}
+}
+
 /// Returns the Kafka `RequestHeader` version (`1` or `2`) for the given API key & version.
 pub fun RequestHeaderVersion(apiKey: I16, apiVersion: I16) -> I16 {
 	if apiKey == API_API_VERSIONS && apiVersion >= 3 as I16 { return 2 as I16 }
@@ -141,7 +153,7 @@ fun EncodeApiVersionsRequestInternal(apiVersion: I16, correlationId: I32, client
 	if apiVersion < 0 as I16 || apiVersion > 3 as I16 {
 		return .Err("kafka: unsupported ApiVersions request version " + I64ToString(apiVersion as I64))
 	}
-	var w = WireWriter.NewFramed()
+	var w = WireWriter.NewFramedWithCapacity(4 + 48 + req.clientSoftwareName.Len() + req.clientSoftwareVersion.Len())
 	let hdr = RequestHeader.New(API_API_VERSIONS, apiVersion, correlationId, clientId)
 	hdr.EncodeTo(var w, RequestHeaderVersion(API_API_VERSIONS, apiVersion))
 	if apiVersion >= 3 as I16 {
@@ -174,13 +186,14 @@ fun DecodeApiVersionsResponseInternal(apiVersion: I16, payload: List[U8], maxFra
 	let rawErr = try r.ReadI16()
 	let errCode = KafkaErrorCode.FromCode(rawErr)
 
-	let keys: List[ApiVersionRange] = []
+	var keys: List[ApiVersionRange] = []
 	var throttleMs: I32 = 0 as I32
 
 	// KIP-511: if a broker rejects v3 with UNSUPPORTED_VERSION (35), it responds in v0 format.
 	let flexible = apiVersion >= 3 as I16 && rawErr != 35 as I16
 	if flexible {
 		let count = try r.ReadCompactArrayLen()
+		keys = List[ApiVersionRange].WithCapacity(DecodeCapacity(count, r.Remaining(), 6))
 		var i: I64 = 0
 		for i < count {
 			let ak = try r.ReadI16()
@@ -194,6 +207,7 @@ fun DecodeApiVersionsResponseInternal(apiVersion: I16, payload: List[U8], maxFra
 		_ = try r.ReadTaggedFields()
 	} else {
 		let count = try r.ReadArrayLen()
+		keys = List[ApiVersionRange].WithCapacity(DecodeCapacity(count, r.Remaining(), 6))
 		var i: I64 = 0
 		for i < count {
 			let ak = try r.ReadI16()
@@ -318,7 +332,19 @@ fun EncodeMetadataRequestInternal(apiVersion: I16, correlationId: I32, clientId:
 	if apiVersion != 1 as I16 && apiVersion != 4 as I16 && apiVersion != 9 as I16 {
 		return .Err("kafka: unsupported Metadata version " + I64ToString(apiVersion as I64) + " (supported: 1, 4, 9)")
 	}
-	var w = WireWriter.NewFramed()
+	var estimate: I64 = 4 + 32 + 16
+	if let .Some(cid) = clientId {
+		estimate += cid.Len()
+	}
+	if let .Some(ts) = req.topics {
+		estimate += ts.Len() * 4
+		var ei: I64 = 0
+		for ei < ts.Len() {
+			estimate += ts[ei].Len()
+			ei += 1
+		}
+	}
+	var w = WireWriter.NewFramedWithCapacity(estimate)
 	let hdr = RequestHeader.New(API_METADATA, apiVersion, correlationId, clientId)
 	hdr.EncodeTo(var w, RequestHeaderVersion(API_METADATA, apiVersion))
 
@@ -371,7 +397,7 @@ pub fun EncodeMetadataRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I
 
 fun ReadI32List(var r: WireReader, flexible: Bool) -> List[I32] ! String {
 	let count = if flexible { try r.ReadCompactArrayLen() } else { try r.ReadArrayLen() }
-	let out: List[I32] = []
+	let out = List[I32].WithCapacity(DecodeCapacity(count, r.Remaining(), 4))
 	var i: I64 = 0
 	for i < count {
 		out.Push(try r.ReadI32())
@@ -396,7 +422,7 @@ fun DecodeMetadataResponseInternal(apiVersion: I16, payload: List[U8], maxFrameB
 	}
 
 	let brokerCount = if flexible { try r.ReadCompactArrayLen() } else { try r.ReadArrayLen() }
-	let brokers: List[BrokerMetadata] = []
+	let brokers = List[BrokerMetadata].WithCapacity(DecodeCapacity(brokerCount, r.Remaining(), 16))
 	var bi: I64 = 0
 	for bi < brokerCount {
 		let nodeId = try r.ReadI32()
@@ -422,7 +448,7 @@ fun DecodeMetadataResponseInternal(apiVersion: I16, payload: List[U8], maxFrameB
 	let controllerId = try r.ReadI32()
 
 	let topicCount = if flexible { try r.ReadCompactArrayLen() } else { try r.ReadArrayLen() }
-	let topics: List[TopicMetadata] = []
+	let topics = List[TopicMetadata].WithCapacity(DecodeCapacity(topicCount, r.Remaining(), 12))
 	var ti: I64 = 0
 	for ti < topicCount {
 		let errCode = KafkaErrorCode.FromCode(try r.ReadI16())
@@ -430,7 +456,7 @@ fun DecodeMetadataResponseInternal(apiVersion: I16, payload: List[U8], maxFrameB
 		let isInternal = try r.ReadBool()
 
 		let partCount = if flexible { try r.ReadCompactArrayLen() } else { try r.ReadArrayLen() }
-		let parts: List[PartitionMetadata] = []
+		let parts = List[PartitionMetadata].WithCapacity(DecodeCapacity(partCount, r.Remaining(), 16))
 		var pi: I64 = 0
 		for pi < partCount {
 			let pErr = KafkaErrorCode.FromCode(try r.ReadI16())
@@ -574,7 +600,28 @@ fun EncodeCreateTopicsRequestInternal(apiVersion: I16, correlationId: I32, clien
 	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
 		return .Err("kafka: unsupported CreateTopics version " + I64ToString(apiVersion as I64) + " (supported: 0, 3)")
 	}
-	var w = WireWriter.NewFramed()
+	var estimate: I64 = 4 + 32 + 8
+	var ei: I64 = 0
+	for ei < req.topics.Len() {
+		let et = req.topics[ei]
+		estimate += et.name.Len() + 20 + et.assignments.Len() * 12 + et.configs.Len() * 12
+		var eai: I64 = 0
+		for eai < et.assignments.Len() {
+			estimate += et.assignments[eai].brokerIds.Len() * 4
+			eai += 1
+		}
+		var eci: I64 = 0
+		for eci < et.configs.Len() {
+			let cfg = et.configs[eci]
+			estimate += cfg.name.Len()
+			if let .Some(v) = cfg.value {
+				estimate += v.Len()
+			}
+			eci += 1
+		}
+		ei += 1
+	}
+	var w = WireWriter.NewFramedWithCapacity(estimate)
 	let hdr = RequestHeader.New(API_CREATE_TOPICS, apiVersion, correlationId, clientId)
 	hdr.EncodeTo(var w, 1 as I16)
 
@@ -644,7 +691,7 @@ fun DecodeCreateTopicsResponseInternal(apiVersion: I16, payload: List[U8], maxFr
 	}
 
 	let count = try r.ReadArrayLen()
-	let topics: List[CreateTopicResult] = []
+	let topics = List[CreateTopicResult].WithCapacity(DecodeCapacity(count, r.Remaining(), 6))
 	var i: I64 = 0
 	for i < count {
 		let name = try r.ReadString()
@@ -699,7 +746,13 @@ fun EncodeDeleteTopicsRequestInternal(apiVersion: I16, correlationId: I32, clien
 	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
 		return .Err("kafka: unsupported DeleteTopics version " + I64ToString(apiVersion as I64) + " (supported: 0, 3)")
 	}
-	var w = WireWriter.NewFramed()
+	var estimate: I64 = 4 + 32 + 8 + req.topicNames.Len() * 4
+	var ei: I64 = 0
+	for ei < req.topicNames.Len() {
+		estimate += req.topicNames[ei].Len()
+		ei += 1
+	}
+	var w = WireWriter.NewFramedWithCapacity(estimate)
 	let hdr = RequestHeader.New(API_DELETE_TOPICS, apiVersion, correlationId, clientId)
 	hdr.EncodeTo(var w, 1 as I16)
 
@@ -739,7 +792,7 @@ fun DecodeDeleteTopicsResponseInternal(apiVersion: I16, payload: List[U8], maxFr
 	}
 
 	let count = try r.ReadArrayLen()
-	let responses: List[DeleteTopicResult] = []
+	let responses = List[DeleteTopicResult].WithCapacity(DecodeCapacity(count, r.Remaining(), 4))
 	var i: I64 = 0
 	for i < count {
 		let name = try r.ReadString()
@@ -817,7 +870,22 @@ fun EncodeProduceRequestInternal(apiVersion: I16, correlationId: I32, clientId: 
 	if apiVersion < 3 as I16 || apiVersion > 7 as I16 {
 		return .Err("kafka: unsupported Produce version " + I64ToString(apiVersion as I64) + " (supported: 3..7)")
 	}
-	var w = WireWriter.NewFramed()
+	var estimate: I64 = 4 + 32 + 32
+	if let .Some(tx) = req.transactionalId {
+		estimate += tx.Len()
+	}
+	var ei: I64 = 0
+	for ei < req.topicData.Len() {
+		let etd = req.topicData[ei]
+		estimate += etd.name.Len() + 12 + etd.partitions.Len() * 12
+		var epi: I64 = 0
+		for epi < etd.partitions.Len() {
+			estimate += etd.partitions[epi].records.Len()
+			epi += 1
+		}
+		ei += 1
+	}
+	var w = WireWriter.NewFramedWithCapacity(estimate)
 	let hdr = RequestHeader.New(API_PRODUCE, apiVersion, correlationId, clientId)
 	hdr.EncodeTo(var w, 1 as I16)
 
@@ -864,12 +932,12 @@ fun DecodeProduceResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBy
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
 
 	let topicCount = try r.ReadArrayLen()
-	let responses: List[ProduceTopicResult] = []
+	let responses = List[ProduceTopicResult].WithCapacity(DecodeCapacity(topicCount, r.Remaining(), 8))
 	var ti: I64 = 0
 	for ti < topicCount {
 		let name = try r.ReadString()
 		let partCount = try r.ReadArrayLen()
-		let parts: List[ProducePartitionResult] = []
+		let parts = List[ProducePartitionResult].WithCapacity(DecodeCapacity(partCount, r.Remaining(), 24))
 		var pi: I64 = 0
 		for pi < partCount {
 			let idx = try r.ReadI32()
@@ -1015,7 +1083,14 @@ fun EncodeFetchRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?S
 	if apiVersion < 4 as I16 || apiVersion > 11 as I16 {
 		return .Err("kafka: unsupported Fetch version " + I64ToString(apiVersion as I64) + " (supported: 4..11)")
 	}
-	var w = WireWriter.NewFramed()
+	var estimate: I64 = 4 + 32 + 32 + req.rackId.Len()
+	var ei: I64 = 0
+	for ei < req.topics.Len() {
+		let et = req.topics[ei]
+		estimate += et.topic.Len() + 8 + et.partitions.Len() * 32
+		ei += 1
+	}
+	var w = WireWriter.NewFramedWithCapacity(estimate)
 	let hdr = RequestHeader.New(API_FETCH, apiVersion, correlationId, clientId)
 	hdr.EncodeTo(var w, 1 as I16)
 
@@ -1108,12 +1183,12 @@ fun DecodeFetchResponseInternal(apiVersion: I16, payload: List[U8], flattenRecor
 	}
 
 	let topicCount = try r.ReadArrayLen()
-	let responses: List[FetchTopicResult] = []
+	let responses = List[FetchTopicResult].WithCapacity(DecodeCapacity(topicCount, r.Remaining(), 8))
 	var ti: I64 = 0
 	for ti < topicCount {
 		let topicName = try r.ReadString()
 		let partCount = try r.ReadArrayLen()
-		let parts: List[FetchPartitionResult] = []
+		let parts = List[FetchPartitionResult].WithCapacity(DecodeCapacity(partCount, r.Remaining(), 32))
 		var pi: I64 = 0
 		for pi < partCount {
 			let partIdx = try r.ReadI32()
@@ -1126,7 +1201,7 @@ fun DecodeFetchResponseInternal(apiVersion: I16, payload: List[U8], flattenRecor
 			}
 
 			let abortedCount = try r.ReadArrayLen()
-			let aborted: List[AbortedTransaction] = []
+			let aborted = List[AbortedTransaction].WithCapacity(DecodeCapacity(abortedCount, r.Remaining(), 16))
 			if abortedCount > 0 {
 				var ai: I64 = 0
 				for ai < abortedCount {
@@ -1150,7 +1225,7 @@ fun DecodeFetchResponseInternal(apiVersion: I16, payload: List[U8], flattenRecor
 			}
 
 			var batches: List[RecordBatch] = []
-			var flatRecords: List[Record] = []
+			var flatRecords = List[Record].WithCapacity(0)
 			if rawBytes.Len() > 0 {
 				batches = try DecodeRecordBatchesWithMaxFrameBytes(rawBytes, maxFrameBytes)
 				if flattenRecords {
@@ -1158,15 +1233,20 @@ fun DecodeFetchResponseInternal(apiVersion: I16, payload: List[U8], flattenRecor
 					if batches.Len() == 1 && !batches[0].IsControlBatch() {
 						flatRecords = batches[0].records
 					} else {
+						var totalRecords: I64 = 0
+						var ci: I64 = 0
+						for ci < batches.Len() {
+							if !batches[ci].IsControlBatch() {
+								totalRecords += batches[ci].records.Len()
+							}
+							ci += 1
+						}
+						flatRecords = List[Record].WithCapacity(totalRecords)
 						var bi: I64 = 0
 						for bi < batches.Len() {
 							let batch = batches[bi]
 							if !batch.IsControlBatch() {
-								var ri: I64 = 0
-								for ri < batch.records.Len() {
-									flatRecords.Push(batch.records[ri])
-									ri += 1
-								}
+								flatRecords.AppendAll(batch.records)
 							}
 							bi += 1
 						}
@@ -1280,7 +1360,14 @@ fun EncodeListOffsetsRequestInternal(apiVersion: I16, correlationId: I32, client
 	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
 		return .Err("kafka: unsupported ListOffsets version " + I64ToString(apiVersion as I64) + " (supported: 1..5)")
 	}
-	var w = WireWriter.NewFramed()
+	var estimate: I64 = 4 + 32 + 16
+	var ei: I64 = 0
+	for ei < req.topics.Len() {
+		let et = req.topics[ei]
+		estimate += et.name.Len() + 8 + et.partitions.Len() * 20
+		ei += 1
+	}
+	var w = WireWriter.NewFramedWithCapacity(estimate)
 	let hdr = RequestHeader.New(API_LIST_OFFSETS, apiVersion, correlationId, clientId)
 	hdr.EncodeTo(var w, 1 as I16)
 
@@ -1337,12 +1424,12 @@ fun DecodeListOffsetsResponseInternal(apiVersion: I16, payload: List[U8], maxFra
 	}
 
 	let topicCount = try r.ReadArrayLen()
-	let topics: List[ListOffsetTopicResult] = []
+	let topics = List[ListOffsetTopicResult].WithCapacity(DecodeCapacity(topicCount, r.Remaining(), 8))
 	var ti: I64 = 0
 	for ti < topicCount {
 		let name = try r.ReadString()
 		let partCount = try r.ReadArrayLen()
-		let parts: List[ListOffsetPartitionResult] = []
+		let parts = List[ListOffsetPartitionResult].WithCapacity(DecodeCapacity(partCount, r.Remaining(), 16))
 		var pi: I64 = 0
 		for pi < partCount {
 			let idx = try r.ReadI32()
@@ -1410,7 +1497,7 @@ fun EncodeFindCoordinatorRequestInternal(apiVersion: I16, correlationId: I32, cl
 	if apiVersion < 0 as I16 || apiVersion > 2 as I16 {
 		return .Err("kafka: unsupported FindCoordinator version " + I64ToString(apiVersion as I64) + " (supported: 0..2)")
 	}
-	var w = WireWriter.NewFramed()
+	var w = WireWriter.NewFramedWithCapacity(4 + 32 + req.key.Len())
 	let hdr = RequestHeader.New(API_FIND_COORDINATOR, apiVersion, correlationId, clientId)
 	hdr.EncodeTo(var w, 1 as I16)
 
@@ -1524,7 +1611,25 @@ fun EncodeOffsetCommitRequestInternal(apiVersion: I16, correlationId: I32, clien
 	if apiVersion < 2 as I16 || apiVersion > 7 as I16 {
 		return .Err("kafka: unsupported OffsetCommit version " + I64ToString(apiVersion as I64) + " (supported: 2..7)")
 	}
-	var w = WireWriter.NewFramed()
+	var estimate: I64 = 4 + 32 + 32 + req.groupId.Len() + req.memberId.Len()
+	if let .Some(gi) = req.groupInstanceId {
+		estimate += gi.Len()
+	}
+	var ei: I64 = 0
+	for ei < req.topics.Len() {
+		let et = req.topics[ei]
+		estimate += et.name.Len() + 8 + et.partitions.Len() * 24
+		var epi: I64 = 0
+		for epi < et.partitions.Len() {
+			let p = et.partitions[epi]
+			if let .Some(md) = p.committedMetadata {
+				estimate += md.Len()
+			}
+			epi += 1
+		}
+		ei += 1
+	}
+	var w = WireWriter.NewFramedWithCapacity(estimate)
 	let hdr = RequestHeader.New(API_OFFSET_COMMIT, apiVersion, correlationId, clientId)
 	hdr.EncodeTo(var w, 1 as I16)
 
@@ -1587,12 +1692,12 @@ fun DecodeOffsetCommitResponseInternal(apiVersion: I16, payload: List[U8], maxFr
 	}
 
 	let topicCount = try r.ReadArrayLen()
-	let topics: List[OffsetCommitTopicResult] = []
+	let topics = List[OffsetCommitTopicResult].WithCapacity(DecodeCapacity(topicCount, r.Remaining(), 8))
 	var ti: I64 = 0
 	for ti < topicCount {
 		let name = try r.ReadString()
 		let partCount = try r.ReadArrayLen()
-		let parts: List[OffsetCommitPartitionResult] = []
+		let parts = List[OffsetCommitPartitionResult].WithCapacity(DecodeCapacity(partCount, r.Remaining(), 6))
 		var pi: I64 = 0
 		for pi < partCount {
 			let idx = try r.ReadI32()
@@ -1663,7 +1768,17 @@ fun EncodeOffsetFetchRequestInternal(apiVersion: I16, correlationId: I32, client
 	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
 		return .Err("kafka: unsupported OffsetFetch version " + I64ToString(apiVersion as I64) + " (supported: 1..5)")
 	}
-	var w = WireWriter.NewFramed()
+	var estimate: I64 = 4 + 32 + 16 + req.groupId.Len()
+	if let .Some(ts) = req.topics {
+		estimate += ts.Len() * 4
+		var ei: I64 = 0
+		for ei < ts.Len() {
+			let et = ts[ei]
+			estimate += et.name.Len() + 4 + et.partitionIndexes.Len() * 4
+			ei += 1
+		}
+	}
+	var w = WireWriter.NewFramedWithCapacity(estimate)
 	let hdr = RequestHeader.New(API_OFFSET_FETCH, apiVersion, correlationId, clientId)
 	hdr.EncodeTo(var w, 1 as I16)
 
@@ -1722,12 +1837,12 @@ fun DecodeOffsetFetchResponseInternal(apiVersion: I16, payload: List[U8], maxFra
 	}
 
 	let topicCount = try r.ReadArrayLen()
-	let topics: List[OffsetFetchTopicResult] = []
+	let topics = List[OffsetFetchTopicResult].WithCapacity(DecodeCapacity(topicCount, r.Remaining(), 8))
 	var ti: I64 = 0
 	for ti < topicCount {
 		let name = try r.ReadString()
 		let partCount = try r.ReadArrayLen()
-		let parts: List[OffsetFetchPartitionResult] = []
+		let parts = List[OffsetFetchPartitionResult].WithCapacity(DecodeCapacity(partCount, r.Remaining(), 14))
 		var pi: I64 = 0
 		for pi < partCount {
 			let idx = try r.ReadI32()

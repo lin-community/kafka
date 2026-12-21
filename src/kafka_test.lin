@@ -1395,6 +1395,142 @@ fun TestFramedPacketPrefixValidation(t: ^testing.Test) {
 	}
 }
 
+fun Crc32cReferenceBitwise(data: List[U8], start: I64, end: I64) -> U32 {
+	var crc: U32 = 0xFFFFFFFF as U32
+	var i = if start < 0 { 0 } else { start }
+	let limit = if end > data.Len() { data.Len() } else { end }
+	for i < limit {
+		crc = crc ^ data[i] as U32
+		var bit: I64 = 0
+		for bit < 8 {
+			if crc & 1 as U32 != 0 as U32 {
+				crc = crc >> 1 ^ CRC32C_POLY
+			} else {
+				crc = crc >> 1
+			}
+			bit += 1
+		}
+		i += 1
+	}
+	crc ^ 0xFFFFFFFF as U32
+}
+
+@Test
+fun TestCrc32cSlicingBy4LargeAndUnalignedRegression(t: ^testing.Test) {
+	// Slicing-by-4 path must match an independent bitwise reference for all
+	// alignments/tails, including large buffers.
+	let sizes: List[I64] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 127, 257, 4096, 65537]
+	let bigLen: I64 = 65537
+	let data = List[U8].WithCapacity(bigLen)
+	var i: I64 = 0
+	for i < bigLen {
+		data.Push((i * 131 + 17 & 255) as U8)
+		i += 1
+	}
+	var si: I64 = 0
+	for si < sizes.Len() {
+		let n = sizes[si]
+		let expected = Crc32cReferenceBitwise(data, 0, n)
+		t.Equal(Crc32cRange(data, 0, n), expected)
+		t.Equal(Crc32c(SliceBytes(data, 0, n)), expected)
+		si += 1
+	}
+
+	// Unaligned start/end offsets agree with the reference and extracted slice.
+	let full = Crc32c(data)
+	t.Equal(full, Crc32cReferenceBitwise(data, 0, data.Len()))
+	t.Equal(Crc32cRange(data, 3, data.Len()), Crc32c(SliceBytes(data, 3, data.Len())))
+	t.Equal(Crc32cRange(data, 1, 65535), Crc32cReferenceBitwise(data, 1, 65535))
+
+	// Incremental update crosses 4-byte boundaries and matches one-shot results.
+	var crc: U32 = 0 as U32
+	let chunkSizes: List[I64] = [1, 2, 3, 5, 7, 11, 64, 257, 1024, 4096]
+	var pos: I64 = 0
+	var ci: I64 = 0
+	for pos < data.Len() {
+		let step = chunkSizes[ci % chunkSizes.Len()]
+		let end = if pos + step < data.Len() { pos + step } else { data.Len() }
+		crc = Crc32cUpdate(crc, data, pos, end)
+		pos = end
+		ci += 1
+	}
+	t.Equal(crc, full)
+
+	// String path (slicing-by-4 over ByteAt) matches List path.
+	let sb = StringBuilder.New()
+	i = 0
+	for i < 20000 {
+		sb.Append((i % 97).ToString())
+		i += 1
+	}
+	let longStr = sb.Build()
+	t.Equal(Crc32cString(longStr), Crc32c(StringToBytes(longStr)))
+	t.Equal(Crc32cString(longStr), Crc32cReferenceBitwise(StringToBytes(longStr), 0, longStr.Len()))
+}
+
+@Test
+fun TestLargeRecordBatchRoundTripAndCrcRegression(t: ^testing.Test) {
+	// Large single batch exercises multi-chunk CRC32C and RecordBatch v2 framing.
+	let recs = List[Record].WithCapacity(512)
+	var i: I64 = 0
+	for i < 512 {
+		let valueLen = 32 + i * 37 % 400
+		let sb = StringBuilder.New()
+		var vi: I64 = 0
+		for vi < valueLen {
+			sb.AppendByte(((vi + i) % 26 + 65) as U8)
+			vi += 1
+		}
+		let valueStr = sb.Build()
+		var rec = if i % 11 == 0 { Record.New(.None, .Some(StringToBytes(valueStr)), []).WithHeader("trace", "batch-" + I64ToString(i)) } else { Record.FromStrings("key-" + I64ToString(i), valueStr).WithHeader("idx", I64ToString(i)).WithHeader("source", "lin-kafka") }
+		rec = rec.WithTimestamp(1700000000000 + i * 3)
+		recs.Push(rec)
+		i += 1
+	}
+	let batch = RecordBatch.FromRecords(recs, 1700000000000)
+	let encoded = batch.Encode()
+	t.Assert(encoded.Len() > 100000, "large batch must be >100KiB, got " + I64ToString(encoded.Len()))
+	var w = WireWriter.NewWithCapacity(encoded.Len())
+	batch.EncodeInto(var w)
+	t.Assert(BytesEqual(encoded, w.Bytes()), "EncodeInto must match Encode for large batch")
+	match DecodeRecordBatch(encoded) {
+		.Ok(dec) => {
+			t.Equal(dec.records.Len(), 512)
+			t.Equal(dec.crc, Crc32cRange(encoded, 21, encoded.Len()))
+			var j: I64 = 0
+			for j < 512 {
+				let got = dec.records[j]
+				t.Equal(got.offset, j)
+				if j % 11 == 0 {
+					t.Equal(got.headers.Len(), 1)
+					t.Assert(got.key == .None, "every 11th record must have null key")
+				} else {
+					t.Equal(got.headers.Len(), 2)
+					match got.ValueString() {
+						.Some(v) => {
+							match recs[j].ValueString() {
+								.Some(orig) => t.Equal(v, orig)
+								.None => t.Fail("source record missing value")
+							}
+						}
+						.None => t.Fail("missing value at record " + I64ToString(j))
+					}
+				}
+				j += 1
+			}
+		}
+		.Err(e) => t.Fail("large DecodeRecordBatch failed: " + e)
+	}
+	// Trailing partial batch truncation still decodes cleanly with maxFrameBytes propagation.
+	var trailing = WireWriter.NewWithCapacity(encoded.Len() + 20)
+	trailing.WriteRawBytes(encoded)
+	trailing.WriteRawBytes([1 as U8, 2 as U8, 3 as U8])
+	match DecodeRecordBatches(trailing.Bytes()) {
+		.Ok(bs) => t.Equal(bs.Len(), 1)
+		.Err(e) => t.Fail("trailing partial batch should be ignored: " + e)
+	}
+}
+
 @Bench
 fun BenchKafkaCrc32c64KB(b: ^testing.Bench) {
 	let data: List[U8] = []

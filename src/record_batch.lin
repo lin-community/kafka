@@ -112,12 +112,8 @@ def Record {
 
 	/// Returns a copy of this record with an additional header appended.
 	pub fun WithHeader(self, key: String, value: String) -> Record {
-		let nextHeaders: List[RecordHeader] = []
-		var i: I64 = 0
-		for i < self.headers.Len() {
-			nextHeaders.Push(self.headers[i])
-			i += 1
-		}
+		let nextHeaders = List[RecordHeader].WithCapacity(self.headers.Len() + 1)
+		nextHeaders.AppendAll(self.headers)
 		nextHeaders.Push(RecordHeader.FromString(key, value))
 		var copy = self
 		copy.headers = nextHeaders
@@ -165,7 +161,7 @@ def RecordBatch {
 	pub fun FromRecords(records: List[Record], defaultTimestampMs: I64) -> RecordBatch {
 		var baseTs = defaultTimestampMs
 		var maxTs = defaultTimestampMs
-		let normalized: List[Record] = []
+		let normalized = List[Record].WithCapacity(records.Len())
 		var i: I64 = 0
 		for i < records.Len() {
 			let rec = records[i]
@@ -331,7 +327,46 @@ def RecordBatch {
 	/// Encodes this `RecordBatch` into canonical Kafka RecordBatch v2 wire bytes,
 	/// automatically computing `batchLength` and the CRC32C checksum.
 	pub fun Encode(self) -> List[U8] {
-		var w = WireWriter.New()
+		var estimate: I64 = RECORD_BATCH_HEADER_SIZE
+		let recCount = self.records.Len()
+		var i: I64 = 0
+		for i < recCount {
+			let rec = self.records[i]
+			estimate += 8
+			match rec.key {
+				.Some(k) => {
+					estimate += 5 + k.Len()
+				}
+				.None => {
+					estimate += 1
+				}
+			}
+			match rec.value {
+				.Some(v) => {
+					estimate += 5 + v.Len()
+				}
+				.None => {
+					estimate += 1
+				}
+			}
+			estimate += 1 + rec.headers.Len() * 6
+			var hi: I64 = 0
+			for hi < rec.headers.Len() {
+				let hdr = rec.headers[hi]
+				estimate += hdr.key.Len()
+				match hdr.value {
+					.Some(hv) => {
+						estimate += 5 + hv.Len()
+					}
+					.None => {
+						estimate += 1
+					}
+				}
+				hi += 1
+			}
+			i += 1
+		}
+		var w = WireWriter.NewWithCapacity(estimate)
 		self.EncodeInto(var w)
 		w.Bytes()
 	}
@@ -396,7 +431,10 @@ fun DecodeRecordBatchAtInternal(buf: List[U8], start: I64, maxFrameBytes: I64) -
 		return .Err("kafka record batch: negative recordsCount " + I64ToString(recordsCount))
 	}
 
-	let records: List[Record] = []
+	// Capacity hint is bounded by the minimum encoded record size (7 bytes) to
+	// avoid over-allocating on malformed/truncated record counts.
+	let recHint = if recordsCount * 7 <= br.Remaining() { recordsCount } else { br.Remaining() / 7 }
+	let records = List[Record].WithCapacity(if recHint > 0 { recHint } else { 0 })
 	var i: I64 = 0
 	for i < recordsCount {
 		let recLen = try br.ReadVarint() as I64
@@ -428,7 +466,8 @@ fun DecodeRecordBatchAtInternal(buf: List[U8], start: I64, maxFrameBytes: I64) -
 		if hdrCount < 0 {
 			return .Err("kafka record batch: negative headersCount " + I64ToString(hdrCount))
 		}
-		let hdrs: List[RecordHeader] = []
+		let hdrHint = if hdrCount * 2 <= rr.Remaining() { hdrCount } else { rr.Remaining() / 2 }
+		let hdrs = List[RecordHeader].WithCapacity(if hdrHint > 0 { hdrHint } else { 0 })
 		var hi: I64 = 0
 		for hi < hdrCount {
 			let hkLen = try rr.ReadVarint() as I64
