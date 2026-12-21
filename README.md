@@ -144,6 +144,8 @@ docker rm -f redpanda-test
 ## Known Limitations
 
 - **Connect timeout**: `std.net.TcpStream.Connect` does not yet expose a connect-phase deadline; `KafkaConfig.connectTimeoutMs` is retained for forward compatibility while `readTimeoutMs` and `writeTimeoutMs` configure socket read and write timeouts.
+- **Plaintext single-broker transport**: connections use plaintext TCP to a single broker; TLS and SASL authentication are not supported.
+- **No consumer group protocol**: coordinator lookup and offset commit/fetch are implemented, but `JoinGroup`, `SyncGroup`, and `Heartbeat` are not, so the client does not participate in broker-managed consumer group rebalancing or liveness.
 
 ## License
 
