@@ -33,7 +33,7 @@ Pure-Lin Apache Kafka binary wire protocol client for the [Lin](https://github.c
 
 ```toml
 [dependencies]
-"lin-community/kafka" = "0.1.3"
+"lin-community/kafka" = "0.1.4"
 ```
 
 ```bash
