@@ -51,6 +51,7 @@ struct MockCommittedOffset {
 // --- In-Process Loopback Mock Kafka Wire Broker ---
 
 fun MockReadFrame(stream: net.TcpStream, buf: List[U8]) -> ?List[U8] {
+	var s = stream
 	for {
 		match UnframeKafkaPacket(buf, 0) {
 			.Ok(.Some(pair)) => {
@@ -64,14 +65,9 @@ fun MockReadFrame(stream: net.TcpStream, buf: List[U8]) -> ?List[U8] {
 				return .Some(pair.0)
 			}
 			.Ok(.None) => {
-				match stream.Recv(16384) {
-					.Ok(chunk) => {
-						if chunk.Len() == 0 { return .None }
-						var i: I64 = 0
-						for i < chunk.Len() {
-							buf.Push(chunk.ByteAt(i))
-							i += 1
-						}
+				match s.Read(buf, 16384) {
+					.Ok(got) => {
+						if got == 0 { return .None }
 					}
 					.Err(_) => return .None
 				}
@@ -821,14 +817,14 @@ fun MockBrokerServe(var stream: net.TcpStream, port: I64, rejectApiVersionsV3: B
 
 @Test
 fun TestLoopbackKafkaClientFullLifecycle(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
@@ -980,14 +976,14 @@ fun TestLoopbackKafkaClientFullLifecycle(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackApiVersionsV3Fallback(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
@@ -1020,14 +1016,14 @@ fun TestLoopbackApiVersionsV3Fallback(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackProducerAndConsumer(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
@@ -1116,14 +1112,14 @@ fun TestConfigTimeoutsAndPipelinedProduceFetchBatches(t: ^testing.Test) {
 	t.Equal(legacyCfg.EffectiveMaxFrameBytes(), DEFAULT_MAX_FRAME_BYTES)
 
 	// KF-8 & KF-4: verify pipelined produce (multi-correlationId) and FetchBatches / ForEachFetchRecord
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
@@ -1198,18 +1194,19 @@ fun TestClientMaxFrameBytesStructuredErrors(t: ^testing.Test) {
 	t.Equal(customCfg.EffectiveMaxFrameBytes(), 64)
 
 	// Outgoing oversized frame is rejected before writing with structured CorruptMessage.
-	var outListener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var outListener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("outListener failed: " + e)
+			t.Fail("outListener failed: " + e.ToString())
 			return
 		}
 	}
-	let outPort = outListener.Port()
+	let outPort = outListener.Port() as I64
 	let outSrv = spawn {
 		if let .Ok(s) = outListener.Accept() {
 			var st = s
-			_ = st.Recv(64)
+			let tmp: List[U8] = []
+			_ = st.Read(tmp, 64)
 			st.Close()
 		}
 		0
@@ -1240,14 +1237,14 @@ fun TestClientMaxFrameBytesStructuredErrors(t: ^testing.Test) {
 
 	// Incoming frame header larger than configured max fails with structured CorruptMessage
 	// before allocating/waiting for the oversized payload.
-	var inListener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var inListener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("inListener failed: " + e)
+			t.Fail("inListener failed: " + e.ToString())
 			return
 		}
 	}
-	let inPort = inListener.Port()
+	let inPort = inListener.Port() as I64
 	let inSrv = spawn {
 		if let .Ok(s) = inListener.Accept() {
 			var st = s
@@ -1293,22 +1290,23 @@ fun TestClientMaxFrameBytesStructuredErrors(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackOutgoingFramePrefixValidation(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		var got: I64 = 0
 		if let .Ok(s) = listener.Accept() {
 			var st = s
-			st.SetReadTimeoutMs(300)
-			match st.Recv(1024) {
-				.Ok(chunk) => {
-					got = chunk.Len()
+			st.SetReadTimeout(time.Duration.FromMillis(300))
+			let tmp: List[U8] = []
+			match st.Read(tmp, 1024) {
+				.Ok(n) => {
+					got = n
 				}
 				.Err(_) => {}
 			}
@@ -1624,14 +1622,14 @@ fun TestLiveKafkaIntegration(t: ^testing.Test) {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestClientProtocolCodecErrorPreservesKafkaErrorCode(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
 			var stream = s

@@ -175,23 +175,18 @@ pub fun ParseBrokerAddr(addr: String) -> struct(String, I64) ! KafkaError {
 fun SendAllKafka(stream: net.TcpStream, bytes: List[U8]) -> Unit ! KafkaError {
 	let total = bytes.Len()
 	if total == 0 { return .Ok(.()) }
+	var s = stream
 	var pos: I64 = 0
 	for pos < total {
 		let end = if pos + KAFKA_SEND_CHUNK_SIZE < total { pos + KAFKA_SEND_CHUNK_SIZE } else { total }
-		let chunk = BytesToStringRange(bytes, pos, end)
-		var off: I64 = 0
-		for off < chunk.Len() {
-			let piece = if off == 0 { chunk } else { chunk.Slice(off, chunk.Len()) }
-			let sent = match stream.Send(piece) {
-				.Ok(n) => n
-				.Err(e) => return .Err(KafkaError.Transport("kafka: tcp send failed: " + e))
-			}
-			if sent <= 0 {
-				return .Err(KafkaError.Transport("kafka: socket closed during write"))
-			}
-			off += sent
+		let sent = match s.Write(bytes[pos..end]) {
+			.Ok(n) => n
+			.Err(e) => return .Err(KafkaError.Transport("kafka: tcp send failed: " + e.ToString()))
 		}
-		pos = end
+		if sent <= 0 {
+			return .Err(KafkaError.Transport("kafka: socket closed during write"))
+		}
+		pos += sent
 	}
 	.Ok(.())
 }
@@ -232,20 +227,26 @@ def KafkaClient {
 	/// Connects to a Kafka broker using an explicit `KafkaConfig`.
 
 	pub fun ConnectConfig(config: KafkaConfig) -> KafkaClient ! KafkaError {
-		let ip = match net.ResolveHost(config.host) {
-			.Ok(a) => a
-			.Err(e) => return .Err(KafkaError.Client("kafka: failed to resolve host '" + config.host + "': " + e))
+		if config.port < 0 || config.port > 65535 {
+			return .Err(KafkaError.Client("kafka: invalid port " + I64ToString(config.port)))
 		}
-		var stream = match net.TcpStream.Connect(ip, config.port) {
+		let ips = match net.Resolve(config.host) {
+			.Ok(addrs) => addrs
+			.Err(e) => return .Err(KafkaError.Client("kafka: failed to resolve host '" + config.host + "': " + e.ToString()))
+		}
+		if ips.Len() == 0 {
+			return .Err(KafkaError.Client("kafka: failed to resolve host '" + config.host + "'"))
+		}
+		var stream = match net.TcpStream.Connect(net.SocketAddr.New(ips[0], config.port as U16)) {
 			.Ok(s) => s
-			.Err(e) => return .Err(KafkaError.Client("kafka: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e))
+			.Err(e) => return .Err(KafkaError.Client("kafka: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e.ToString()))
 		}
 		if config.readTimeoutMs > 0 {
-			stream.SetReadTimeoutMs(config.readTimeoutMs)
+			stream.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
 		}
 		let writeTimeout = if config.writeTimeoutMs > 0 { config.writeTimeoutMs } else { config.readTimeoutMs }
 		if writeTimeout > 0 {
-			stream.SetWriteTimeoutMs(writeTimeout)
+			stream.SetWriteTimeout(time.Duration.FromMillis(writeTimeout))
 		}
 		.Ok(KafkaClient.FromStream(stream, config))
 	}
@@ -339,18 +340,17 @@ def KafkaClient {
 					return .Ok(pair.0)
 				}
 				.None => {
-					let chunk = match self.stream.Recv(KAFKA_RECV_CHUNK_SIZE) {
-						.Ok(c) => c
+					let got = match self.stream.Read(self.readBuf, KAFKA_RECV_CHUNK_SIZE) {
+						.Ok(n) => n
 						.Err(e) => {
 							self.Close()
-							return .Err(KafkaError.Transport("kafka: tcp recv failed: " + e))
+							return .Err(KafkaError.Transport("kafka: tcp recv failed: " + e.ToString()))
 						}
 					}
-					if chunk.Len() == 0 {
+					if got == 0 {
 						self.Close()
 						return .Err(KafkaError.Transport("kafka: unexpected EOF from broker"))
 					}
-					AppendStringBytes(self.readBuf, chunk)
 				}
 			}
 		}
