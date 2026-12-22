@@ -4,7 +4,7 @@ Pure-Lin Apache Kafka binary wire protocol client for the [Lin](https://github.c
 
 ## Features
 
-- **100% Pure Lin (`[pure]`) & Zero External Dependencies**: Built strictly on Lin's standard library (`std.strings`, `std.net`, `std.time`). No C / `librdkafka` FFI required.
+- **100% Pure Lin (`[pure]`)**: Built strictly on Lin's standard library plus the pure-Lin `lin-community/tls` package for TLS 1.3. No C / `librdkafka` FFI required.
 - **Target-Independent Binary Wire Protocol & RecordBatch v2 Codec**:
   - Length-prefixed request/response framing, `RequestHeader` v1/v2 (KIP-482), `ResponseHeader` v0/v1 (including KIP-511 `ApiVersions` v0 response header handling).
   - Big-endian binary primitives, unsigned base-128 varint, overflow-free ZigZag `VARINT` / `VARLONG`, nullable & compact strings/bytes/arrays, and KIP-482 `TAG_BUFFER` tagged fields.
@@ -19,6 +19,11 @@ Pure-Lin Apache Kafka binary wire protocol client for the [Lin](https://github.c
   - `Fetch` (v4–v11 with RecordBatch v2 decoding & control-batch filtering)
   - `ListOffsets` (v1–v5: `OFFSET_EARLIEST = -2`, `OFFSET_LATEST = -1`, or timestamp)
   - Consumer group basics: `FindCoordinator` (v0–v2), `OffsetCommit` (v2–v7), `OffsetFetch` (v1–v5)
+- **Plaintext TCP and Pure-Lin TLS 1.3 Transport (`Plain | Tls`)**:
+  - `KafkaConfig.tlsEnabled` enables RFC 8446 TLS 1.3 over the same buffered protocol pipeline.
+  - Server certificate chain and hostname verification are enabled by default (`serverName` overrides the verified name; empty uses `host`).
+  - `rootCaPem` supplies a custom PEM root CA bundle (private deployments / loopback tests); empty uses system roots.
+  - Any TLS handshake or verification failure returns an error — the client never silently downgrades to plaintext.
 - **High-Level `std.net` Client (`BuildTarget.HAS_NET`)**:
   - `KafkaClient` (`Connect`, `ApiVersions`, `Metadata`, `MetadataVersion`, `CreateTopic`, `DeleteTopic`, `ListOffsets`, `EarliestOffset`, `LatestOffset`, `Produce`, `ProduceBatch`, `Fetch`, `FindCoordinator`, `CommitOffset`, `FetchOffset`, `Close`)
   - `Producer` (`Connect`, `Send`, `SendString`, `SendTo`, `SendBatch`, `Close`)
@@ -28,7 +33,7 @@ Pure-Lin Apache Kafka binary wire protocol client for the [Lin](https://github.c
 
 ```toml
 [dependencies]
-"lin-community/kafka" = "0.1.0"
+"lin-community/kafka" = "0.1.3"
 ```
 
 ```bash
@@ -143,8 +148,8 @@ docker rm -f redpanda-test
 
 ## Known Limitations
 
-- **Connect timeout**: `std.net.TcpStream.Connect` does not yet expose a connect-phase deadline; `KafkaConfig.connectTimeoutMs` is retained for forward compatibility while `readTimeoutMs` and `writeTimeoutMs` configure socket read and write timeouts.
-- **Plaintext single-broker transport**: connections use plaintext TCP to a single broker; TLS and SASL authentication are not supported.
+- **Single-broker transport**: connections target a single broker over plaintext TCP or TLS 1.3 (`KafkaConfig.tlsEnabled`); SASL authentication is not supported.
+- **Connect timeout**: `KafkaConfig.connectTimeoutMs` configures the `std.net.TcpStream.ConnectWith` connect phase; `readTimeoutMs` and `writeTimeoutMs` configure socket read and write deadlines (TLS streams capture them during the handshake).
 - **No consumer group protocol**: coordinator lookup and offset commit/fetch are implemented, but `JoinGroup`, `SyncGroup`, and `Heartbeat` are not, so the client does not participate in broker-managed consumer group rebalancing or liveness.
 
 ## License

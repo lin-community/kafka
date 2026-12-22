@@ -4,6 +4,7 @@ import std.net
 import std.os
 import std.testing
 import std.time
+import tls
 
 // --- Address Parsing Tests ---
 
@@ -36,6 +37,23 @@ fun TestParseBrokerAddr(t: ^testing.Test) {
 	if let .Ok(_) = ParseBrokerAddr("127.0.0.1:notaport") {
 		t.Fail("non-numeric port must fail")
 	}
+	match ParseBrokerAddr("[::1]:19092") {
+		.Ok(p) => {
+			t.Equal(p.0, "::1")
+			t.Equal(p.1, 19092)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match ParseBrokerAddr("kafka://[::1]:9092") {
+		.Ok(p) => {
+			t.Equal(p.0, "::1")
+			t.Equal(p.1, 9092)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	if let .Ok(_) = ParseBrokerAddr("[::1") {
+		t.Fail("unterminated IPv6 bracket must fail")
+	}
 }
 
 struct MockPartitionLog {
@@ -50,7 +68,7 @@ struct MockCommittedOffset {
 
 // --- In-Process Loopback Mock Kafka Wire Broker ---
 
-fun MockReadFrame(stream: net.TcpStream, buf: List[U8]) -> ?List[U8] {
+fun MockReadFrame(var transport: Transport, buf: List[U8]) -> ?List[U8] {
 	for {
 		match UnframeKafkaPacket(buf, 0) {
 			.Ok(.Some(pair)) => {
@@ -64,14 +82,9 @@ fun MockReadFrame(stream: net.TcpStream, buf: List[U8]) -> ?List[U8] {
 				return .Some(pair.0)
 			}
 			.Ok(.None) => {
-				match stream.Recv(16384) {
-					.Ok(chunk) => {
-						if chunk.Len() == 0 { return .None }
-						var i: I64 = 0
-						for i < chunk.Len() {
-							buf.Push(chunk.ByteAt(i))
-							i += 1
-						}
+				match transport.ReadInto(buf, 16384) {
+					.Ok(got) => {
+						if got == 0 { return .None }
 					}
 					.Err(_) => return .None
 				}
@@ -82,16 +95,16 @@ fun MockReadFrame(stream: net.TcpStream, buf: List[U8]) -> ?List[U8] {
 	.None
 }
 
-fun MockBrokerServe(var stream: net.TcpStream, port: I64, rejectApiVersionsV3: Bool) {
+fun MockBrokerServe(var transport: Transport, port: I64, rejectApiVersionsV3: Bool) {
 	defer {
-		stream.Close()
+		transport.Close()
 	}
 	let buf: List[U8] = []
 	var topics: Map[String, MockPartitionLog] = [:]
 	var committed: Map[String, MockCommittedOffset] = [:]
 
 	for {
-		let payload = match MockReadFrame(stream, buf) {
+		let payload = match MockReadFrame(var transport, buf) {
 			.Some(p) => p
 			.None => return
 		}
@@ -813,7 +826,7 @@ fun MockBrokerServe(var stream: net.TcpStream, port: I64, rejectApiVersionsV3: B
 			return
 		}
 
-		if let .Err(_) = SendAllKafka(stream, FrameKafkaPacket(w.Bytes())) {
+		if let .Err(_) = SendAllKafka(var transport, FrameKafkaPacket(w.Bytes())) {
 			return
 		}
 	}
@@ -821,19 +834,19 @@ fun MockBrokerServe(var stream: net.TcpStream, port: I64, rejectApiVersionsV3: B
 
 @Test
 fun TestLoopbackKafkaClientFullLifecycle(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
-			var st = s
-			MockBrokerServe(var st, port, false)
+			var transport = Transport.Plain(s)
+			MockBrokerServe(var transport, port, false)
 		}
 		0
 	}
@@ -980,19 +993,19 @@ fun TestLoopbackKafkaClientFullLifecycle(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackApiVersionsV3Fallback(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
-			var st = s
-			MockBrokerServe(var st, port, true)
+			var transport = Transport.Plain(s)
+			MockBrokerServe(var transport, port, true)
 		}
 		0
 	}
@@ -1020,19 +1033,19 @@ fun TestLoopbackApiVersionsV3Fallback(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackProducerAndConsumer(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
-			var st = s
-			MockBrokerServe(var st, port, false)
+			var transport = Transport.Plain(s)
+			MockBrokerServe(var transport, port, false)
 		}
 		0
 	}
@@ -1114,21 +1127,24 @@ fun TestConfigTimeoutsAndPipelinedProduceFetchBatches(t: ^testing.Test) {
 	t.Equal(legacyCfg.readTimeoutMs, 4500)
 	t.Equal(legacyCfg.maxFrameBytes, 0)
 	t.Equal(legacyCfg.EffectiveMaxFrameBytes(), DEFAULT_MAX_FRAME_BYTES)
+	t.Assert(!legacyCfg.tlsEnabled, "legacy KafkaConfig literal must default tlsEnabled=false")
+	t.Equal(legacyCfg.rootCaPem, "")
+	t.Equal(legacyCfg.serverName, "")
 
 	// KF-8 & KF-4: verify pipelined produce (multi-correlationId) and FetchBatches / ForEachFetchRecord
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
-			var st = s
-			MockBrokerServe(var st, port, false)
+			var transport = Transport.Plain(s)
+			MockBrokerServe(var transport, port, false)
 		}
 		0
 	}
@@ -1198,18 +1214,19 @@ fun TestClientMaxFrameBytesStructuredErrors(t: ^testing.Test) {
 	t.Equal(customCfg.EffectiveMaxFrameBytes(), 64)
 
 	// Outgoing oversized frame is rejected before writing with structured CorruptMessage.
-	var outListener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var outListener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("outListener failed: " + e)
+			t.Fail("outListener failed: " + e.ToString())
 			return
 		}
 	}
-	let outPort = outListener.Port()
+	let outPort = outListener.Port() as I64
 	let outSrv = spawn {
 		if let .Ok(s) = outListener.Accept() {
 			var st = s
-			_ = st.Recv(64)
+			let tmp: List[U8] = []
+			_ = st.Read(tmp, 64)
 			st.Close()
 		}
 		0
@@ -1240,30 +1257,31 @@ fun TestClientMaxFrameBytesStructuredErrors(t: ^testing.Test) {
 
 	// Incoming frame header larger than configured max fails with structured CorruptMessage
 	// before allocating/waiting for the oversized payload.
-	var inListener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var inListener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("inListener failed: " + e)
+			t.Fail("inListener failed: " + e.ToString())
 			return
 		}
 	}
-	let inPort = inListener.Port()
+	let inPort = inListener.Port() as I64
 	let inSrv = spawn {
 		if let .Ok(s) = inListener.Accept() {
 			var st = s
+			var transport = Transport.Plain(st)
 			let buf: List[U8] = []
-			match MockReadFrame(st, buf) {
+			match MockReadFrame(var transport, buf) {
 				.Some(_) => {}
 				.None => {
-					st.Close()
+					transport.Close()
 					return 0
 				}
 			}
 			var hdrW = WireWriter.New()
 			hdrW.WriteI32(65 as I32)
-			_ = SendAllKafka(st, hdrW.Bytes())
+			_ = SendAllKafka(var transport, hdrW.Bytes())
 			time.SleepMillis(50)
-			st.Close()
+			transport.Close()
 		}
 		0
 	}
@@ -1293,22 +1311,23 @@ fun TestClientMaxFrameBytesStructuredErrors(t: ^testing.Test) {
 
 @Test
 fun TestLoopbackOutgoingFramePrefixValidation(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		var got: I64 = 0
 		if let .Ok(s) = listener.Accept() {
 			var st = s
-			st.SetReadTimeoutMs(300)
-			match st.Recv(1024) {
-				.Ok(chunk) => {
-					got = chunk.Len()
+			st.SetReadTimeout(time.Duration.FromMillis(300))
+			let tmp: List[U8] = []
+			match st.Read(tmp, 1024) {
+				.Ok(n) => {
+					got = n
 				}
 				.Err(_) => {}
 			}
@@ -1353,14 +1372,14 @@ fun TestLoopbackOutgoingFramePrefixValidation(t: ^testing.Test) {
 fun TestLoopbackReadBufCompactionAndLargeFrames(t: ^testing.Test) {
 	// Server pre-sends many large ApiVersions v3 response frames in one stream so
 	// the client readBuf advances readPos across many frames and compacts repeatedly.
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let responseCount: I64 = 48
 	let apiCount: I64 = 700
 	let srvTask = spawn {
@@ -1386,21 +1405,24 @@ fun TestLoopbackReadBufCompactionAndLargeFrames(t: ^testing.Test) {
 				all.AppendAll(w.FinishFramed())
 				ri += 1
 			}
-			if let .Err(_) = SendAllKafka(st, all) {
-				st.Close()
+			var transport = Transport.Plain(st)
+			if let .Err(_) = SendAllKafka(var transport, all) {
+				transport.Close()
 				return 0
 			}
-			st.SetReadTimeoutMs(3000)
+			var transportTimeout = transport
+			transportTimeout.SetReadTimeoutMs(3000)
+			let drain: List[U8] = []
 			for {
-				match st.Recv(4096) {
-					.Ok(chunk) => {
-						if chunk.Len() == 0 {
-							st.Close()
+				match transportTimeout.ReadInto(drain, 4096) {
+					.Ok(got) => {
+						if got == 0 {
+							transportTimeout.Close()
 							return 0
 						}
 					}
 					.Err(_) => {
-						st.Close()
+						transportTimeout.Close()
 						return 0
 					}
 				}
@@ -1714,22 +1736,23 @@ fun TestLiveKafkaIntegration(t: ^testing.Test) {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestClientProtocolCodecErrorPreservesKafkaErrorCode(t: ^testing.Test) {
-	var listener = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("listener failed: " + e)
+			t.Fail("listener failed: " + e.ToString())
 			return
 		}
 	}
-	let port = listener.Port()
+	let port = listener.Port() as I64
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
 			var stream = s
 			defer {
 				stream.Close()
 			}
+			var transport = Transport.Plain(stream)
 			let buf: List[U8] = []
-			let reqPayload = match MockReadFrame(stream, buf) {
+			let reqPayload = match MockReadFrame(var transport, buf) {
 				.Some(p) => p
 				.None => {
 					return 0
@@ -1744,7 +1767,7 @@ fun TestClientProtocolCodecErrorPreservesKafkaErrorCode(t: ^testing.Test) {
 			}
 			var w = WireWriter.NewFramed()
 			w.WriteI32(cid)
-			_ = SendAllKafka(stream, w.FinishFramed())
+			_ = SendAllKafka(var transport, w.FinishFramed())
 		}
 		0
 	}
@@ -1769,4 +1792,311 @@ fun TestClientProtocolCodecErrorPreservesKafkaErrorCode(t: ^testing.Test) {
 	client.Close()
 	_ = srvTask.Join()
 	listener.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestClientIPv6LoopbackRoundTrip(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV6(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("IPv6 listener failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		if let .Ok(s) = listener.Accept() {
+			var transport = Transport.Plain(s)
+			MockBrokerServe(var transport, port, false)
+		}
+		true
+	}
+	let cfg = KafkaConfig.New("::1", port).WithReadTimeoutMs(5000).WithWriteTimeoutMs(5000)
+	var client = match KafkaClient.ConnectConfig(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("IPv6 connect failed: " + e.ToString())
+			_ = srvTask.Join()
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+	match client.ApiVersions() {
+		.Ok(av) => t.Assert(av.apiKeys.Len() >= 4, "expected advertised API keys over IPv6")
+		.Err(e) => t.Fail("IPv6 ApiVersions failed: " + e.ToString())
+	}
+	client.Close()
+	t.Assert(srvTask.Join(), "IPv6 loopback mock broker failed")
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestLoopbackTlsSelfSignedEd25519Handshake(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed config failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TLS listener failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		var conn = match tls.TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => s
+			.Err(_) => {
+				var c = tcp
+				c.Close()
+				return false
+			}
+		}
+		var transport = Transport.Tls(conn)
+		MockBrokerServe(var transport, port, false)
+		true
+	}
+	let cfg = KafkaConfig.New("127.0.0.1", port).WithReadTimeoutMs(5000).WithWriteTimeoutMs(5000).WithTls(certPem, "localhost")
+	t.Assert(cfg.tlsEnabled, "WithTls must enable TLS")
+	var client = match KafkaClient.ConnectConfig(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("TLS connect failed: " + e.ToString())
+			_ = srvTask.Join()
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+	match client.ApiVersions() {
+		.Ok(av) => t.Assert(av.apiKeys.Len() >= 4, "TLS ApiVersions expected advertised API keys")
+		.Err(e) => t.Fail("TLS ApiVersions failed: " + e.ToString())
+	}
+	match client.CreateTopic("tls-orders", 1 as I32, 1 as I16) {
+		.Ok(res) => t.Equal(res.name, "tls-orders")
+		.Err(e) => t.Fail("TLS CreateTopic failed: " + e.ToString())
+	}
+	match client.Metadata(.Some(["tls-orders"])) {
+		.Ok(meta) => {
+			t.Equal(meta.brokers.Len(), 1)
+			t.Assert(meta.FindTopic("tls-orders") != .None, "tls-orders must be in TLS Metadata")
+		}
+		.Err(e) => t.Fail("TLS Metadata failed: " + e.ToString())
+	}
+	match client.Produce("tls-orders", 0 as I32, .Some(StringToBytes("tls-k")), .Some(StringToBytes("tls-value")), [RecordHeader.FromString("trace", "tls-1")]) {
+		.Ok(p) => t.Equal(p.baseOffset, 0)
+		.Err(e) => t.Fail("TLS Produce failed: " + e.ToString())
+	}
+	match client.Fetch("tls-orders", 0 as I32, 0, 65536 as I32) {
+		.Ok(part) => {
+			t.Equal(part.records.Len(), 1)
+			match part.records[0].ValueString() {
+				.Some(v) => t.Equal(v, "tls-value")
+				.None => t.Fail("TLS fetched record value missing")
+			}
+			match part.records[0].KeyString() {
+				.Some(k) => t.Equal(k, "tls-k")
+				.None => t.Fail("TLS fetched record key missing")
+			}
+		}
+		.Err(e) => t.Fail("TLS Fetch failed: " + e.ToString())
+	}
+	client.Close()
+	t.Assert(srvTask.Join(), "TLS loopback mock broker failed")
+}
+
+@When(BuildTarget.HAS_NET)
+fun TestTlsRejectsWithConfig(t: ^testing.Test, srvCfg: tls.TlsServerConfig, cfg: KafkaConfig, label: String) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail(label + " listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	var caseCfg = cfg
+	caseCfg.host = "127.0.0.1"
+	caseCfg.port = port
+	caseCfg.readTimeoutMs = 5000
+	caseCfg.writeTimeoutMs = 5000
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		match tls.TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => {
+				var c = s
+				c.Close()
+				false
+			}
+			.Err(_) => {
+				var c = tcp
+				c.Close()
+				true
+			}
+		}
+	}
+	match KafkaClient.ConnectConfig(caseCfg) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail(label + " must reject but connected")
+		}
+		.Err(e) => {
+			t.Equal(e.code, .NetworkException)
+			t.Assert(e.message.Contains("tls handshake failed"), label + " expected TLS handshake failure detail, got: " + e.message)
+		}
+	}
+	t.Assert(srvTask.Join(), label + " server must observe failed TLS handshake (no plaintext downgrade)")
+	listener.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestTlsRejectsBadCertAndHostnameMismatch(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed config failed: " + e)
+			return
+		}
+	}
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	// Untrusted self-signed cert: system roots (empty rootCaPem) must reject.
+	var badCertCfg = KafkaConfig.Default()
+	badCertCfg.tlsEnabled = true
+	badCertCfg.serverName = "localhost"
+	TestTlsRejectsWithConfig(t, srvCfg, badCertCfg, "bad-cert")
+
+	// Trusted root but hostname mismatch must reject.
+	var badNameCfg = KafkaConfig.Default()
+	badNameCfg.tlsEnabled = true
+	badNameCfg.rootCaPem = certPem
+	badNameCfg.serverName = "wrong-host.example"
+	TestTlsRejectsWithConfig(t, srvCfg, badNameCfg, "hostname-mismatch")
+}
+
+@Test
+fun TestLegacyKafkaConfigLiteralTlsDefaults(t: ^testing.Test) {
+	// Pre-TLS KafkaConfig literal omitting new fields must compile with secure defaults.
+	let oldLiteral = KafkaConfig{
+		host: "127.0.0.1"
+		port: 9092
+		clientId: "lin-kafka"
+		connectTimeoutMs: 10000
+		readTimeoutMs: 30000
+		writeTimeoutMs: 30000
+		maxFrameBytes: 104857600
+		acks: ACKS_LEADER
+		produceTimeoutMs: 10000 as I32
+		fetchMaxWaitMs: 500 as I32
+		fetchMinBytes: 1 as I32
+		fetchMaxBytes: 1048576 as I32
+	}
+	t.Assert(!oldLiteral.tlsEnabled, "tlsEnabled must default to false")
+	t.Equal(oldLiteral.rootCaPem, "")
+	t.Equal(oldLiteral.serverName, "")
+	let defaults = KafkaConfig.Default()
+	t.Assert(!defaults.tlsEnabled, "Default must stay plaintext for compatibility")
+	t.Equal(defaults.rootCaPem, "")
+	t.Equal(defaults.serverName, "")
+	let tlsCfg = defaults.WithTls("PEM", "broker.example")
+	t.Assert(tlsCfg.tlsEnabled, "WithTls must enable TLS")
+	t.Equal(tlsCfg.rootCaPem, "PEM")
+	t.Equal(tlsCfg.serverName, "broker.example")
+}
+
+@When(BuildTarget.HAS_NET)
+fun BenchKafkaTransportPayload(size: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(size)
+	var i: I64 = 0
+	for i < size {
+		out.Push((i * 31 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@When(BuildTarget.HAS_NET)
+@Bench
+fun BenchKafkaTransportPlainRoundTrip1KB(b: ^testing.Bench) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(_) => panic "bench: listen failed"
+	}
+	let port = listener.Port()
+	let payload = BenchKafkaTransportPayload(1024)
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		var tr = Transport.Plain(tcp)
+		defer {
+			tr.Close()
+		}
+		let echo: List[U8] = List[U8].WithCapacity(2048)
+		for true {
+			echo.Clear()
+			let n = match tr.ReadInto(echo, 4096) {
+				.Ok(got) => got
+				.Err(_) => return false
+			}
+			if n == 0 { return true }
+			match tr.WriteBytes(echo) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+		}
+		true
+	}
+	let clientTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(c) => c
+		.Err(_) => panic "bench: connect failed"
+	}
+	var tr = Transport.Plain(clientTcp)
+	let readBuf: List[U8] = List[U8].WithCapacity(2048)
+	b.SetBytes(2048)
+	b.Iter(() => {
+		match tr.WriteBytes(payload) {
+			.Ok(_) => {}
+			.Err(_) => b.Keep(false)
+		}
+		readBuf.Clear()
+		var got: I64 = 0
+		for got < 1024 {
+			let n = match tr.ReadInto(readBuf, 1024 - got) {
+				.Ok(v) => v
+				.Err(_) => 0
+			}
+			if n == 0 { break }
+			got += n
+		}
+		b.Keep(got)
+	})
+	tr.Close()
+	listener.Close()
+	_ = serverTask.Join()
 }

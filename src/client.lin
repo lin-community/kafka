@@ -1,5 +1,5 @@
 //! High-level pure-Lin Apache Kafka client (`KafkaClient`), `Producer`, and
-//! `Consumer` helpers built on `std.net.TcpStream`.
+//! `Consumer` helpers built on `Transport` (`std.net.TcpStream` or pure-Lin TLS 1.3).
 //!
 //! Available on all targets with `BuildTarget.HAS_NET`.
 
@@ -16,7 +16,6 @@ const DEFAULT_PRODUCE_TIMEOUT_MS: I32 = 10000 as I32
 const DEFAULT_FETCH_MAX_WAIT_MS: I32 = 500 as I32
 const DEFAULT_FETCH_MAX_BYTES: I32 = 1048576 as I32
 const KAFKA_RECV_CHUNK_SIZE: I64 = 16384
-const KAFKA_SEND_CHUNK_SIZE: I64 = 65536
 const READ_BUF_COMPACT_THRESHOLD: I64 = 4096
 
 pub struct KafkaConfig {
@@ -30,6 +29,12 @@ pub struct KafkaConfig {
 	/// Maximum accepted/emitted Kafka frame payload size in bytes.
 	/// `0` falls back to `DEFAULT_MAX_FRAME_BYTES` (keeps old struct literals valid).
 	pub maxFrameBytes: I64 = 0
+	/// Enables TLS 1.3 transport instead of plaintext TCP. Defaults to `false` (keeps old struct literals valid).
+	pub tlsEnabled: Bool = false
+	/// PEM-encoded custom root CA bundle for TLS verification. Empty uses the system roots.
+	pub rootCaPem: String = ""
+	/// Overrides the TLS SNI / hostname verification name. Empty uses `host`.
+	pub serverName: String = ""
 	pub acks: I16
 	pub produceTimeoutMs: I32
 	pub fetchMaxWaitMs: I32
@@ -58,6 +63,9 @@ def KafkaConfig {
 			readTimeoutMs: DEFAULT_READ_TIMEOUT_MS
 			writeTimeoutMs: DEFAULT_WRITE_TIMEOUT_MS
 			maxFrameBytes: DEFAULT_MAX_FRAME_BYTES
+			tlsEnabled: false
+			rootCaPem: ""
+			serverName: ""
 			acks: ACKS_LEADER
 			produceTimeoutMs: DEFAULT_PRODUCE_TIMEOUT_MS
 			fetchMaxWaitMs: DEFAULT_FETCH_MAX_WAIT_MS
@@ -119,6 +127,23 @@ def KafkaConfig {
 		copy
 	}
 
+	/// Returns a copy with TLS 1.3 enabled, optionally pinning a custom root CA PEM
+	/// and TLS server name (empty values use system roots / `host`).
+	pub fun WithTls(self, rootCaPem: String, serverName: String) -> KafkaConfig {
+		var copy = self
+		copy.tlsEnabled = true
+		copy.rootCaPem = rootCaPem
+		copy.serverName = serverName
+		copy
+	}
+
+	/// Returns a copy with TLS enabled or disabled.
+	pub fun WithTlsEnabled(self, enabled: Bool) -> KafkaConfig {
+		var copy = self
+		copy.tlsEnabled = enabled
+		copy
+	}
+
 	/// Returns the effective maximum frame payload size (`maxFrameBytes <= 0` uses
 	/// `DEFAULT_MAX_FRAME_BYTES`).
 	pub fun EffectiveMaxFrameBytes(self) -> I64 {
@@ -153,16 +178,42 @@ pub fun ParseBrokerAddr(addr: String) -> struct(String, I64) ! KafkaError {
 		clean = clean.Slice(8, clean.Len())
 	}
 	if clean == "" { return .Err(KafkaError.Client("kafka: empty broker address")) }
-	// Find last ':' for host:port split (supports IPv4 & hostnames).
+	// Bracketed IPv6 literal: "[::1]:9092" or "[::1]".
+	if clean.StartsWith("[") {
+		var closeIdx: I64 = -1
+		var bi: I64 = 1
+		for bi < clean.Len() {
+			if clean.ByteAt(bi) == b']' {
+				closeIdx = bi
+				break
+			}
+			bi += 1
+		}
+		if closeIdx <= 1 {
+			return .Err(KafkaError.Client("kafka: malformed IPv6 broker address '" + addr + "'"))
+		}
+		let v6host = clean.Slice(1, closeIdx)
+		if closeIdx + 1 == clean.Len() { return .Ok(.(v6host, DEFAULT_KAFKA_PORT)) }
+		if clean.ByteAt(closeIdx + 1) != b':' {
+			return .Err(KafkaError.Client("kafka: malformed broker address '" + addr + "'"))
+		}
+		let portStr = clean.Slice(closeIdx + 2, clean.Len())
+		let port = try ParsePositiveInt(portStr)
+		return .Ok(.(v6host, port))
+	}
+	// Find last ':' for host:port split (supports IPv4, hostnames & bare IPv6).
+	var colonCount: I64 = 0
 	var colonIdx: I64 = -1
 	var i: I64 = 0
 	for i < clean.Len() {
 		if clean.ByteAt(i) == b':' {
+			colonCount += 1
 			colonIdx = i
 		}
 		i += 1
 	}
-	if colonIdx < 0 { return .Ok(.(clean, DEFAULT_KAFKA_PORT)) }
+	if colonCount == 0 { return .Ok(.(clean, DEFAULT_KAFKA_PORT)) }
+	if colonCount > 1 { return .Ok(.(clean, DEFAULT_KAFKA_PORT)) }
 	let host = clean.Slice(0, colonIdx)
 	let portStr = clean.Slice(colonIdx + 1, clean.Len())
 	if host == "" {
@@ -172,20 +223,74 @@ pub fun ParseBrokerAddr(addr: String) -> struct(String, I64) ! KafkaError {
 	.Ok(.(host, port))
 }
 
-fun SendAllKafka(stream: net.TcpStream, bytes: List[U8]) -> Unit ! KafkaError {
+fun SendAllKafka(var transport: Transport, bytes: List[U8]) -> Unit ! KafkaError {
 	let total = bytes.Len()
 	if total == 0 { return .Ok(.()) }
-	var pos: I64 = 0
-	for pos < total {
-		let end = if pos + KAFKA_SEND_CHUNK_SIZE < total { pos + KAFKA_SEND_CHUNK_SIZE } else { total }
-		let chunk = BytesToStringRange(bytes, pos, end)
-		match stream.SendAll(chunk) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(KafkaError.Transport("kafka: tcp send failed: " + e))
-		}
-		pos = end
+	match transport.WriteBytes(bytes) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(KafkaError.Transport("kafka: tcp send failed: " + e.ToString()))
 	}
-	.Ok(.())
+}
+
+fun DialTlsTransport(tcp: net.TcpStream, config: KafkaConfig) -> Transport ! KafkaError {
+	let verifyName = if config.serverName.Len() > 0 { config.serverName } else { config.host }
+	let writeTimeout = if config.writeTimeoutMs > 0 { config.writeTimeoutMs } else { config.readTimeoutMs }
+	match TlsHandshake(tcp, verifyName, config.rootCaPem, config.readTimeoutMs, writeTimeout) {
+		.Ok(stream) => .Ok(Transport.Tls(stream))
+		.Err(e) => {
+			var closed = tcp
+			closed.Close()
+			.Err(KafkaError.Transport("kafka: tls handshake failed: " + e))
+		}
+	}
+}
+
+fun DialTransport(config: KafkaConfig) -> Transport ! KafkaError {
+	if config.port <= 0 || config.port > 65535 {
+		return .Err(KafkaError.Client("kafka: invalid port " + I64ToString(config.port)))
+	}
+	let ips = match net.Resolve(config.host) {
+		.Ok(addrs) => addrs
+		.Err(e) => return .Err(KafkaError.Client("kafka: failed to resolve host '" + config.host + "': " + e.ToString()))
+	}
+	if ips.Len() == 0 {
+		return .Err(KafkaError.Client("kafka: failed to resolve host '" + config.host + "'"))
+	}
+	let connectTimeout = if config.connectTimeoutMs > 0 { config.connectTimeoutMs } else { DEFAULT_CONNECT_TIMEOUT_MS }
+	let connectOpts = net.ConnectOptions{
+		timeout: time.Duration.FromMillis(connectTimeout)
+		noDelay: true
+		keepAlive: false
+	}
+	var tcpOpt: ?net.TcpStream = .None
+	var lastErr = ""
+	for ip in ips {
+		let addr = net.SocketAddr.New(ip, config.port as U16)
+		match net.TcpStream.ConnectWith(addr, connectOpts) {
+			.Ok(s) => {
+				tcpOpt = .Some(s)
+				break
+			}
+			.Err(e) => {
+				lastErr = e.ToString()
+			}
+		}
+	}
+	var tcp = match tcpOpt {
+		.Some(s) => s
+		.None => return .Err(KafkaError.Client("kafka: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + lastErr))
+	}
+	if config.readTimeoutMs > 0 {
+		tcp.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
+	}
+	let writeTimeout = if config.writeTimeoutMs > 0 { config.writeTimeoutMs } else { config.readTimeoutMs }
+	if writeTimeout > 0 {
+		tcp.SetWriteTimeout(time.Duration.FromMillis(writeTimeout))
+	}
+	if !config.tlsEnabled { return .Ok(Transport.Plain(tcp)) }
+	// TLS is explicitly requested: any handshake/verification failure must reject
+	// the connection instead of silently downgrading to plaintext.
+	DialTlsTransport(tcp, config)
 }
 
 pub struct ProduceItem {
@@ -204,7 +309,7 @@ def ProduceItem {
 }
 
 pub struct KafkaClient {
-	stream: net.TcpStream
+	transport: Transport
 	readBuf: List[U8]
 	readPos: I64
 	nextCorrelationId: I32
@@ -213,7 +318,7 @@ pub struct KafkaClient {
 }
 
 def KafkaClient {
-	/// Stateful TCP client for the Apache Kafka binary wire protocol.
+	/// Stateful TCP/TLS client for the Apache Kafka binary wire protocol.
 
 	/// Connects to a Kafka broker at `addr` (e.g. `"127.0.0.1:9092"`).
 	pub fun Connect(addr: String) -> KafkaClient ! KafkaError {
@@ -224,31 +329,25 @@ def KafkaClient {
 	/// Connects to a Kafka broker using an explicit `KafkaConfig`.
 
 	pub fun ConnectConfig(config: KafkaConfig) -> KafkaClient ! KafkaError {
-		let ip = match net.ResolveHost(config.host) {
-			.Ok(a) => a
-			.Err(e) => return .Err(KafkaError.Client("kafka: failed to resolve host '" + config.host + "': " + e))
+		let transport = match DialTransport(config) {
+			.Ok(t) => t
+			.Err(e) => return .Err(e)
 		}
-		var stream = match net.TcpStream.Connect(ip, config.port) {
-			.Ok(s) => s
-			.Err(e) => return .Err(KafkaError.Client("kafka: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + e))
-		}
-		_ = stream.SetNoDelay(true)
-		if config.readTimeoutMs > 0 {
-			stream.SetReadTimeoutMs(config.readTimeoutMs)
-		}
-		let writeTimeout = if config.writeTimeoutMs > 0 { config.writeTimeoutMs } else { config.readTimeoutMs }
-		if writeTimeout > 0 {
-			stream.SetWriteTimeoutMs(writeTimeout)
-		}
-		.Ok(KafkaClient.FromStream(stream, config))
+		.Ok(KafkaClient.FromTransport(transport, config))
 	}
 
-	/// Wraps an already-connected `std.net.TcpStream` in a `KafkaClient`.
+	/// Wraps an already-connected `std.net.TcpStream` in a `KafkaClient` (plaintext).
 
 	pub fun FromStream(stream: net.TcpStream, config: KafkaConfig) -> KafkaClient {
+		KafkaClient.FromTransport(Transport.Plain(stream), config)
+	}
+
+	/// Wraps an already-established `Transport` (plaintext or TLS 1.3) in a `KafkaClient`.
+
+	pub fun FromTransport(transport: Transport, config: KafkaConfig) -> KafkaClient {
 		let emptyBuf: List[U8] = []
 		KafkaClient{
-			stream: stream
+			transport: transport
 			readBuf: emptyBuf
 			readPos: 0
 			nextCorrelationId: 1 as I32
@@ -263,12 +362,12 @@ def KafkaClient {
 		self.closed
 	}
 
-	/// Closes the underlying TCP socket (idempotent).
+	/// Closes the underlying transport (plaintext TCP or TLS 1.3, idempotent).
 
 	pub fun Close(var self) {
 		if !self.closed {
 			self.closed = true
-			self.stream.Close()
+			self.transport.Close()
 		}
 	}
 
@@ -310,7 +409,7 @@ def KafkaClient {
 	fun WriteFrame(var self, frame: List[U8]) -> Unit ! KafkaError {
 		if self.closed { return .Err(KafkaError.Transport("kafka: client is closed")) }
 		try self.ValidateOutgoingFrame(frame)
-		if let .Err(e) = SendAllKafka(self.stream, frame) {
+		if let .Err(e) = SendAllKafka(var self.transport, frame) {
 			self.Close()
 			return .Err(e)
 		}
@@ -334,18 +433,17 @@ def KafkaClient {
 					return .Ok(pair.0)
 				}
 				.None => {
-					let chunk = match self.stream.Recv(KAFKA_RECV_CHUNK_SIZE) {
-						.Ok(c) => c
+					let got = match self.transport.ReadInto(self.readBuf, KAFKA_RECV_CHUNK_SIZE) {
+						.Ok(n) => n
 						.Err(e) => {
 							self.Close()
-							return .Err(KafkaError.Transport("kafka: tcp recv failed: " + e))
+							return .Err(KafkaError.Transport("kafka: tcp recv failed: " + e.ToString()))
 						}
 					}
-					if chunk.Len() == 0 {
+					if got == 0 {
 						self.Close()
 						return .Err(KafkaError.Transport("kafka: unexpected EOF from broker"))
 					}
-					AppendStringBytes(self.readBuf, chunk)
 				}
 			}
 		}

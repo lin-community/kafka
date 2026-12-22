@@ -1,0 +1,228 @@
+//! Unified plaintext / TLS 1.3 transport layer for the Kafka client.
+//!
+//! `Transport` wraps either a raw `std.net.TcpStream` (`Plain`) or an established
+//! pure-Lin TLS 1.3 `tls.TlsStream` (`Tls`) behind the same zero-copy read/write
+//! surface. TLS connections always verify the server certificate chain and
+//! hostname; a handshake failure never falls back to plaintext.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.time
+import tls
+
+/// Transport over an unencrypted TCP stream or a TLS 1.3 stream.
+pub enum Transport {
+	Plain(net.TcpStream)
+	Tls(tls.TlsStream)
+}
+
+fun TransportTlsIoError(msg: String) -> io.IoError {
+	var kind: io.IoErrorKind = .Other
+	if msg.Contains("closed") {
+		kind = .BrokenPipe
+	} else if msg.Contains("timed out") || msg.Contains("timeout") {
+		kind = .TimedOut
+	}
+	io.IoError.New(kind, msg)
+}
+
+/// Performs a TLS 1.3 client handshake over an existing TCP stream.
+///
+/// Certificate and hostname verification stay enabled by default. `rootCaPem`
+/// may supply a custom CA bundle (for private deployments or loopback tests);
+/// an empty value uses the system roots. Returns `.Err` on any handshake or
+/// verification failure — never downgrades to plaintext.
+pub fun TlsHandshake(tcp: net.TcpStream, serverName: String, rootCaPem: String, readTimeoutMs: I64, writeTimeoutMs: I64) -> tls.TlsStream ! String {
+	var cfg = tls.TlsClientConfig.Default()
+	cfg.insecureSkipVerify = false
+	cfg.serverName = serverName
+	if readTimeoutMs > 0 {
+		cfg.readTimeoutMs = readTimeoutMs
+	}
+	if writeTimeoutMs > 0 {
+		cfg.writeTimeoutMs = writeTimeoutMs
+	}
+	if rootCaPem.Len() > 0 {
+		match cfg.AddRootCaPem(rootCaPem) {
+			.Ok(_) => {}
+			.Err(e) => return .Err("invalid root CA PEM: " + e)
+		}
+	}
+	tls.TlsClient.Handshake(tcp, serverName, cfg)
+}
+
+def Transport {
+	/// Returns `true` when this transport carries a TLS 1.3 stream.
+	pub fun IsTls(self) -> Bool {
+		match self {
+			.Tls(_) => true
+			.Plain(_) => false
+		}
+	}
+
+	/// Reads up to `max` bytes and appends them to `buf`.
+	///
+	/// Plaintext reads directly into `buf` via `TcpStream.Read` (zero-copy append);
+	/// TLS decrypts application data and appends it without a `String` conversion.
+	/// Returns `.Ok(0)` on clean EOF.
+	pub fun ReadInto(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		if max < 0 {
+			return .Err(io.IoError.New(.InvalidInput, "kafka: negative read limit"))
+		}
+		if max == 0 { return .Ok(0) }
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				let res = s.Read(buf, max)
+				*self = Transport.Plain(s)
+				res
+			}
+			.Tls(s0) => {
+				var t = s0
+				let res = t.Read(max)
+				*self = Transport.Tls(t)
+				match res {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 { return .Ok(0) }
+						buf.AppendSlice(chunk.AsSlice())
+						.Ok(chunk.Len())
+					}
+					.Err(msg) => .Err(TransportTlsIoError(msg))
+				}
+			}
+		}
+	}
+
+	/// Writes all bytes of `data` (borrowed `Slice[U8]`) to the transport.
+	///
+	/// Plaintext TCP loops `Write` over the slice without any heap allocation; TLS
+	/// copies into a list for `TlsStream.WriteAll`. Call `WriteBytes` for owned
+	/// `List[U8]` frames to use zero-copy `io.WriteAll` / TLS `WriteAll`.
+	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
+		if data.Len() == 0 { return .Ok(.()) }
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				var off: I64 = 0
+				let total = data.Len()
+				for off < total {
+					let chunk = data[off..total]
+					let sent = match s.Write(chunk) {
+						.Ok(n) => n
+						.Err(e) => {
+							*self = Transport.Plain(s)
+							return .Err(e)
+						}
+					}
+					if sent <= 0 {
+						*self = Transport.Plain(s)
+						return .Err(io.IoError.New(.WriteZero, "kafka: socket closed during write"))
+					}
+					off += sent
+				}
+				*self = Transport.Plain(s)
+				.Ok(.())
+			}
+			.Tls(s0) => {
+				var t = s0
+				let tmp = List[U8].WithCapacity(data.Len())
+				tmp.AppendSlice(data)
+				let res: Unit ! io.IoError = match t.WriteAll(tmp) {
+					.Ok(_) => .Ok(.())
+					.Err(msg) => .Err(TransportTlsIoError(msg))
+				}
+				*self = Transport.Tls(t)
+				res
+			}
+		}
+	}
+
+	/// Zero-copy `io.WriteAll` send path for owned `List[U8]` frames (no copy on plain or TLS).
+	pub fun WriteBytes(var self, data: List[U8]) -> Unit ! io.IoError {
+		if data.Len() == 0 { return .Ok(.()) }
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				let res = io.WriteAll[net.TcpStream](var s, data.AsSlice())
+				*self = Transport.Plain(s)
+				res
+			}
+			.Tls(s0) => {
+				var t = s0
+				let res: Unit ! io.IoError = match t.WriteAll(data) {
+					.Ok(_) => .Ok(.())
+					.Err(msg) => .Err(TransportTlsIoError(msg))
+				}
+				*self = Transport.Tls(t)
+				res
+			}
+		}
+	}
+
+	/// Updates the read timeout in milliseconds (`0` disables it).
+	///
+	/// Applied to plaintext sockets; TLS 1.3 streams capture timeouts at connect time.
+	pub fun SetReadTimeoutMs(var self, ms: I64) {
+		let d = time.Duration.FromMillis(ms)
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				s.SetReadTimeout(d)
+				*self = Transport.Plain(s)
+			}
+			.Tls(_) => {}
+		}
+	}
+
+	/// Updates the write timeout in milliseconds (`0` disables it).
+	///
+	/// Applied to plaintext sockets; TLS 1.3 streams capture timeouts at connect time.
+	pub fun SetWriteTimeoutMs(var self, ms: I64) {
+		let d = time.Duration.FromMillis(ms)
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				s.SetWriteTimeout(d)
+				*self = Transport.Plain(s)
+			}
+			.Tls(_) => {}
+		}
+	}
+
+	/// Updates both read and write timeouts in milliseconds.
+	pub fun SetTimeoutMs(var self, readMs: I64, writeMs: I64) {
+		self.SetReadTimeoutMs(readMs)
+		self.SetWriteTimeoutMs(writeMs)
+	}
+
+	/// Closes the transport (idempotent for both plain TCP and TLS close_notify).
+	pub fun Close(var self) {
+		match *self {
+			.Plain(s0) => {
+				var s = s0
+				s.Close()
+				*self = Transport.Plain(s)
+			}
+			.Tls(s0) => {
+				var s = s0
+				s.Close()
+				*self = Transport.Tls(s)
+			}
+		}
+	}
+}
+
+def Transport: io.Reader {
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		self.ReadInto(buf, max)
+	}
+}
+
+def Transport: io.Writer {
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		try self.WriteAll(data)
+		.Ok(data.Len())
+	}
+}
