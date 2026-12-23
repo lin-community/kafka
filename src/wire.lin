@@ -486,7 +486,7 @@ def WireReader {
 
 	fun Ensure(self, n: I64) -> Unit ! String {
 		if n < 0 || self.pos + n > self.end {
-			return .Err("kafka wire: unexpected end of buffer (need " + I64ToString(n) + " bytes, have " + I64ToString(self.Remaining()) + ")")
+			return .Err("kafka wire: unexpected end of buffer (need " + n.ToString() + " bytes, have " + self.Remaining().ToString() + ")")
 		}
 		.Ok(.())
 	}
@@ -563,7 +563,7 @@ def WireReader {
 	/// Reads exactly `n` raw bytes.
 
 	pub fun ReadRawBytes(var self, n: I64) -> List[U8] ! String {
-		if n < 0 { return .Err("kafka wire: negative byte count " + I64ToString(n)) }
+		if n < 0 { return .Err("kafka wire: negative byte count " + n.ToString()) }
 		try self.Ensure(n)
 		let out = SliceBytes(self.buf, self.pos, self.pos + n)
 		self.pos += n
@@ -573,7 +573,7 @@ def WireReader {
 	/// Reads exactly `n` raw UTF-8 bytes as a `String`.
 
 	pub fun ReadRawString(var self, n: I64) -> String ! String {
-		if n < 0 { return .Err("kafka wire: negative string length " + I64ToString(n)) }
+		if n < 0 { return .Err("kafka wire: negative string length " + n.ToString()) }
 		try self.Ensure(n)
 		let start = self.pos
 		let limit = start + n
@@ -752,11 +752,11 @@ pub const DEFAULT_MAX_FRAME_BYTES: I64 = 104857600
 /// `DEFAULT_MAX_FRAME_BYTES`). Rejects negative and oversized lengths.
 pub fun ValidateKafkaFrameLength(frameLen: I64, maxBytes: I64) -> Unit ! String {
 	if frameLen < 0 {
-		return .Err("kafka wire: negative frame size " + I64ToString(frameLen))
+		return .Err("kafka wire: negative frame size " + frameLen.ToString())
 	}
 	let limit = if maxBytes <= 0 { DEFAULT_MAX_FRAME_BYTES } else { maxBytes }
 	if frameLen > limit {
-		return .Err("kafka wire: frame size " + I64ToString(frameLen) + " exceeds max " + I64ToString(limit) + " bytes")
+		return .Err("kafka wire: frame size " + frameLen.ToString() + " exceeds max " + limit.ToString() + " bytes")
 	}
 	.Ok(.())
 }
@@ -766,7 +766,7 @@ pub fun ValidateKafkaFrameLength(frameLen: I64, maxBytes: I64) -> Unit ! String 
 pub fun ValidateKafkaMessageSize(payload: List[U8], maxBytes: I64) -> Unit ! String {
 	let limit = if maxBytes <= 0 { DEFAULT_MAX_FRAME_BYTES } else { maxBytes }
 	if payload.Len() > limit {
-		return .Err("kafka wire: message size " + I64ToString(payload.Len()) + " exceeds max " + I64ToString(limit) + " bytes")
+		return .Err("kafka wire: message size " + payload.Len().ToString() + " exceeds max " + limit.ToString() + " bytes")
 	}
 	.Ok(.())
 }
@@ -811,7 +811,7 @@ pub fun FinishKafkaFrameWithLimit(var w: WireWriter, maxFrameBytes: I64) -> List
 /// and that it matches the actual payload byte count (`frame.Len() - 4`).
 pub fun ValidateKafkaFramedPacket(frame: List[U8], maxBytes: I64) -> Unit ! String {
 	if frame.Len() < 4 {
-		return .Err("kafka wire: frame too short for length prefix (" + I64ToString(frame.Len()) + " bytes)")
+		return .Err("kafka wire: frame too short for length prefix (" + frame.Len().ToString() + " bytes)")
 	}
 	var r = WireReader.FromRange(frame, 0, 4)
 	let prefixLen = match r.ReadI32() {
@@ -821,7 +821,7 @@ pub fun ValidateKafkaFramedPacket(frame: List[U8], maxBytes: I64) -> Unit ! Stri
 	try ValidateKafkaFrameLength(prefixLen, maxBytes)
 	let actualLen = frame.Len() - 4
 	if prefixLen != actualLen {
-		return .Err("kafka wire: frame length prefix " + I64ToString(prefixLen) + " does not match actual payload size " + I64ToString(actualLen))
+		return .Err("kafka wire: frame length prefix " + prefixLen.ToString() + " does not match actual payload size " + actualLen.ToString())
 	}
 	.Ok(.())
 }
@@ -848,7 +848,7 @@ pub fun UnframeKafkaPacket(buf: List[U8], off: I64) -> ?struct(List[U8], I64) ! 
 /// Returns `.Ok(.None)` when more transport bytes are needed for an otherwise valid frame.
 pub fun UnframeKafkaPacketWithError(buf: List[U8], off: I64, maxFrameBytes: I64) -> ?struct(List[U8], I64) ! KafkaError {
 	if off < 0 || off > buf.Len() {
-		return .Err(KafkaError.Codec("kafka wire: invalid frame offset " + I64ToString(off) + " for buffer length " + I64ToString(buf.Len())))
+		return .Err(KafkaError.Codec("kafka wire: invalid frame offset " + off.ToString() + " for buffer length " + buf.Len().ToString()))
 	}
 	let avail = buf.Len() - off
 	if avail < 4 { return .Ok(.None) }

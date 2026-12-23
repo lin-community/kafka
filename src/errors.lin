@@ -395,7 +395,7 @@ def KafkaErrorCode {
 			.PreferredLeaderNotAvailable => "PREFERRED_LEADER_NOT_AVAILABLE"
 			.GroupMaxSizeReached => "GROUP_MAX_SIZE_REACHED"
 			.FencedInstanceId => "FENCED_INSTANCE_ID"
-			.Unknown(c) => "UNKNOWN_ERROR(" + I64ToString(c as I64) + ")"
+			.Unknown(c) => "UNKNOWN_ERROR(" + (c as I64).ToString() + ")"
 		}
 	}
 }
@@ -422,14 +422,14 @@ def KafkaError {
 	/// Constructs a broker protocol error with a canonical `KafkaErrorCode`.
 
 	pub fun Protocol(code: KafkaErrorCode, message: String) -> KafkaError {
-		let msg = if message == "" { "kafka: broker error " + code.Name() + " (" + I64ToString(code.Code() as I64) + ")" } else { message }
+		let msg = if message == "" { "kafka: broker error " + code.Name() + " (" + (code.Code() as I64).ToString() + ")" } else { message }
 		KafkaError{ code: code; message: msg; isProtocolError: true }
 	}
 
 	/// Constructs a broker protocol error from a raw `INT16` wire code and context label.
 	pub fun FromWireCode(rawCode: I16, context: String) -> KafkaError {
 		let ec = KafkaErrorCode.FromCode(rawCode)
-		let msg = context + ": " + ec.Name() + " (" + I64ToString(rawCode as I64) + ")"
+		let msg = context + ": " + ec.Name() + " (" + (rawCode as I64).ToString() + ")"
 		KafkaError{ code: ec; message: msg; isProtocolError: true }
 	}
 
@@ -460,7 +460,7 @@ def KafkaError: ToString {
 	/// Formats this error as a human-readable string.
 	pub fun ToString(self) -> String {
 		if self.isProtocolError {
-			return "[" + self.code.Name() + "(" + I64ToString(self.code.Code() as I64) + ")] " + self.message
+			return "[" + self.code.Name() + "(" + (self.code.Code() as I64).ToString() + ")] " + self.message
 		}
 		self.message
 	}

@@ -735,7 +735,7 @@ fun MockBrokerServe(var transport: Transport, port: I64, rejectApiVersionsV3: Bo
 						.Ok(m) => m
 						.Err(_) => emptyMeta
 					}
-					let k = groupId + "/" + tName + "/" + I64ToString(pIdx as I64)
+					let k = groupId + "/" + tName + "/" + (pIdx as I64).ToString()
 					committed.Set(k, MockCommittedOffset{ offset: off; metadata: meta })
 					tNames.Push(tName)
 					pIdxs.Push(pIdx)
@@ -796,7 +796,7 @@ fun MockBrokerServe(var transport: Transport, port: I64, rejectApiVersionsV3: Bo
 			for ri < tNames.Len() {
 				let tn = tNames[ri]
 				let pi = pIdxs[ri]
-				let k = groupId + "/" + tn + "/" + I64ToString(pi as I64)
+				let k = groupId + "/" + tn + "/" + (pi as I64).ToString()
 				w.WriteString(tn)
 				w.WriteArrayLen(1)
 				w.WriteI32(pi)
@@ -851,7 +851,7 @@ fun TestLoopbackKafkaClientFullLifecycle(t: ^testing.Test) {
 		0
 	}
 
-	let addr = "127.0.0.1:" + I64ToString(port)
+	let addr = "127.0.0.1:" + port.ToString()
 	var client = match KafkaClient.Connect(addr) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -1010,7 +1010,7 @@ fun TestLoopbackApiVersionsV3Fallback(t: ^testing.Test) {
 		0
 	}
 
-	var client = match KafkaClient.Connect("127.0.0.1:" + I64ToString(port)) {
+	var client = match KafkaClient.Connect("127.0.0.1:" + port.ToString()) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("Connect failed: " + e.ToString())
@@ -1050,7 +1050,7 @@ fun TestLoopbackProducerAndConsumer(t: ^testing.Test) {
 		0
 	}
 
-	var client = match KafkaClient.Connect("127.0.0.1:" + I64ToString(port)) {
+	var client = match KafkaClient.Connect("127.0.0.1:" + port.ToString()) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("Connect failed: " + e.ToString())
@@ -1450,7 +1450,7 @@ fun TestLoopbackReadBufCompactionAndLargeFrames(t: ^testing.Test) {
 				t.Equal(resp.apiKeys[i % apiCount].minVersion, 0 as I16)
 			}
 			.Err(e) => {
-				t.Fail("ApiVersions #" + I64ToString(i) + " failed: " + e.ToString())
+				t.Fail("ApiVersions #" + i.ToString() + " failed: " + e.ToString())
 				i = responseCount
 			}
 		}
@@ -1499,8 +1499,8 @@ fun TestLiveKafkaIntegration(t: ^testing.Test) {
 	}
 
 	// 2. CreateTopic with unique name
-	let topicName = "lin-kafka-it-" + I64ToString(time.SystemTime.Now().UnixMillis())
-	let groupId = "lin-kafka-grp-" + I64ToString(time.SystemTime.Now().UnixMillis())
+	let topicName = "lin-kafka-it-" + time.SystemTime.Now().UnixMillis().ToString()
+	let groupId = "lin-kafka-grp-" + time.SystemTime.Now().UnixMillis().ToString()
 	match client.CreateTopic(topicName, 1 as I32, 1 as I16) {
 		.Ok(res) => t.Equal(res.name, topicName)
 		.Err(e) => {

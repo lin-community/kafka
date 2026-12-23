@@ -247,7 +247,7 @@ fun DialTlsTransport(tcp: net.TcpStream, config: KafkaConfig) -> Transport ! Kaf
 
 fun DialTransport(config: KafkaConfig) -> Transport ! KafkaError {
 	if config.port <= 0 || config.port > 65535 {
-		return .Err(KafkaError.Client("kafka: invalid port " + I64ToString(config.port)))
+		return .Err(KafkaError.Client("kafka: invalid port " + config.port.ToString()))
 	}
 	let ips = match net.Resolve(config.host) {
 		.Ok(addrs) => addrs
@@ -278,7 +278,7 @@ fun DialTransport(config: KafkaConfig) -> Transport ! KafkaError {
 	}
 	var tcp = match tcpOpt {
 		.Some(s) => s
-		.None => return .Err(KafkaError.Client("kafka: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + lastErr))
+		.None => return .Err(KafkaError.Client("kafka: failed to connect to " + config.host + ":" + config.port.ToString() + ": " + lastErr))
 	}
 	if config.readTimeoutMs > 0 {
 		tcp.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
@@ -397,7 +397,7 @@ def KafkaClient {
 
 	fun ValidateOutgoingFrame(self, frame: List[U8]) -> Unit ! KafkaError {
 		if frame.Len() < 4 {
-			return .Err(KafkaError.Codec("kafka wire: frame too short for length prefix (" + I64ToString(frame.Len()) + " bytes)"))
+			return .Err(KafkaError.Codec("kafka wire: frame too short for length prefix (" + frame.Len().ToString() + " bytes)"))
 		}
 		match ValidateKafkaFramedPacket(frame, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(_) => {}
@@ -462,7 +462,7 @@ def KafkaClient {
 			.Err(e) => return .Err(KafkaError.Codec(e))
 		}
 		if gotCid != expectedCorrelationId {
-			return .Err(KafkaError.Codec("kafka: correlation_id mismatch (expected " + I64ToString(expectedCorrelationId as I64) + ", got " + I64ToString(gotCid as I64) + ")"))
+			return .Err(KafkaError.Codec("kafka: correlation_id mismatch (expected " + (expectedCorrelationId as I64).ToString() + ", got " + (gotCid as I64).ToString() + ")"))
 		}
 		.Ok(payload)
 	}
@@ -498,7 +498,7 @@ def KafkaClient {
 				.Err(e) => return .Err(KafkaError.Codec(e))
 			}
 			if gotCid != expectedCorrelationIds[i] {
-				return .Err(KafkaError.Codec("kafka: pipelined correlation_id mismatch (expected " + I64ToString(expectedCorrelationIds[i] as I64) + ", got " + I64ToString(gotCid as I64) + ")"))
+				return .Err(KafkaError.Codec("kafka: pipelined correlation_id mismatch (expected " + (expectedCorrelationIds[i] as I64).ToString() + ", got " + (gotCid as I64).ToString() + ")"))
 			}
 			payloads.Push(payload)
 			i += 1

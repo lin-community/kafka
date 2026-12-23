@@ -151,7 +151,7 @@ def ApiVersionsResponse {
 /// Encodes a framed `ApiVersions` request (v0–v3).
 fun EncodeApiVersionsRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: ApiVersionsRequest, maxFrameBytes: I64) -> List[U8] ! String {
 	if apiVersion < 0 as I16 || apiVersion > 3 as I16 {
-		return .Err("kafka: unsupported ApiVersions request version " + I64ToString(apiVersion as I64))
+		return .Err("kafka: unsupported ApiVersions request version " + (apiVersion as I64).ToString())
 	}
 	var w = WireWriter.NewFramedWithCapacity(4 + 48 + req.clientSoftwareName.Len() + req.clientSoftwareVersion.Len())
 	let hdr = RequestHeader.New(API_API_VERSIONS, apiVersion, correlationId, clientId)
@@ -179,7 +179,7 @@ pub fun EncodeApiVersionsRequestWithMaxFrameBytes(apiVersion: I16, correlationId
 fun DecodeApiVersionsResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> ApiVersionsResponse ! String {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion < 0 as I16 || apiVersion > 3 as I16 {
-		return .Err("kafka: unsupported ApiVersions response version " + I64ToString(apiVersion as I64))
+		return .Err("kafka: unsupported ApiVersions response version " + (apiVersion as I64).ToString())
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
@@ -330,7 +330,7 @@ def MetadataResponse {
 /// Encodes a framed `Metadata` request (v1, v4, or v9).
 fun EncodeMetadataRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: MetadataRequest, maxFrameBytes: I64) -> List[U8] ! String {
 	if apiVersion != 1 as I16 && apiVersion != 4 as I16 && apiVersion != 9 as I16 {
-		return .Err("kafka: unsupported Metadata version " + I64ToString(apiVersion as I64) + " (supported: 1, 4, 9)")
+		return .Err("kafka: unsupported Metadata version " + (apiVersion as I64).ToString() + " (supported: 1, 4, 9)")
 	}
 	var estimate: I64 = 4 + 32 + 16
 	if let .Some(cid) = clientId {
@@ -410,7 +410,7 @@ fun ReadI32List(var r: WireReader, flexible: Bool) -> List[I32] ! String {
 fun DecodeMetadataResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> MetadataResponse ! String {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion != 1 as I16 && apiVersion != 4 as I16 && apiVersion != 9 as I16 {
-		return .Err("kafka: unsupported Metadata version " + I64ToString(apiVersion as I64) + " (supported: 1, 4, 9)")
+		return .Err("kafka: unsupported Metadata version " + (apiVersion as I64).ToString() + " (supported: 1, 4, 9)")
 	}
 	let flexible = apiVersion >= 9 as I16
 	var r = WireReader.New(payload)
@@ -598,7 +598,7 @@ pub struct CreateTopicsResponse {
 /// Encodes a framed `CreateTopics` request (v0 or v3).
 fun EncodeCreateTopicsRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: CreateTopicsRequest, maxFrameBytes: I64) -> List[U8] ! String {
 	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
-		return .Err("kafka: unsupported CreateTopics version " + I64ToString(apiVersion as I64) + " (supported: 0, 3)")
+		return .Err("kafka: unsupported CreateTopics version " + (apiVersion as I64).ToString() + " (supported: 0, 3)")
 	}
 	var estimate: I64 = 4 + 32 + 8
 	var ei: I64 = 0
@@ -680,7 +680,7 @@ pub fun EncodeCreateTopicsRequestWithMaxFrameBytes(apiVersion: I16, correlationI
 fun DecodeCreateTopicsResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> CreateTopicsResponse ! String {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
-		return .Err("kafka: unsupported CreateTopics version " + I64ToString(apiVersion as I64) + " (supported: 0, 3)")
+		return .Err("kafka: unsupported CreateTopics version " + (apiVersion as I64).ToString() + " (supported: 0, 3)")
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
@@ -744,7 +744,7 @@ pub struct DeleteTopicsResponse {
 /// Encodes a framed `DeleteTopics` request (v0 or v3).
 fun EncodeDeleteTopicsRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: DeleteTopicsRequest, maxFrameBytes: I64) -> List[U8] ! String {
 	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
-		return .Err("kafka: unsupported DeleteTopics version " + I64ToString(apiVersion as I64) + " (supported: 0, 3)")
+		return .Err("kafka: unsupported DeleteTopics version " + (apiVersion as I64).ToString() + " (supported: 0, 3)")
 	}
 	var estimate: I64 = 4 + 32 + 8 + req.topicNames.Len() * 4
 	var ei: I64 = 0
@@ -781,7 +781,7 @@ pub fun EncodeDeleteTopicsRequestWithMaxFrameBytes(apiVersion: I16, correlationI
 fun DecodeDeleteTopicsResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> DeleteTopicsResponse ! String {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
-		return .Err("kafka: unsupported DeleteTopics version " + I64ToString(apiVersion as I64) + " (supported: 0, 3)")
+		return .Err("kafka: unsupported DeleteTopics version " + (apiVersion as I64).ToString() + " (supported: 0, 3)")
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
@@ -868,7 +868,7 @@ pub struct ProduceResponse {
 /// Encodes a framed `Produce` request (v3–v7).
 fun EncodeProduceRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: ProduceRequest, maxFrameBytes: I64) -> List[U8] ! String {
 	if apiVersion < 3 as I16 || apiVersion > 7 as I16 {
-		return .Err("kafka: unsupported Produce version " + I64ToString(apiVersion as I64) + " (supported: 3..7)")
+		return .Err("kafka: unsupported Produce version " + (apiVersion as I64).ToString() + " (supported: 3..7)")
 	}
 	var estimate: I64 = 4 + 32 + 32
 	if let .Some(tx) = req.transactionalId {
@@ -926,7 +926,7 @@ pub fun EncodeProduceRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I3
 fun DecodeProduceResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> ProduceResponse ! String {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion < 3 as I16 || apiVersion > 7 as I16 {
-		return .Err("kafka: unsupported Produce version " + I64ToString(apiVersion as I64) + " (supported: 3..7)")
+		return .Err("kafka: unsupported Produce version " + (apiVersion as I64).ToString() + " (supported: 3..7)")
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
@@ -1081,7 +1081,7 @@ pub struct FetchResponse {
 /// Encodes a framed `Fetch` request (v4–v11).
 fun EncodeFetchRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: FetchRequest, maxFrameBytes: I64) -> List[U8] ! String {
 	if apiVersion < 4 as I16 || apiVersion > 11 as I16 {
-		return .Err("kafka: unsupported Fetch version " + I64ToString(apiVersion as I64) + " (supported: 4..11)")
+		return .Err("kafka: unsupported Fetch version " + (apiVersion as I64).ToString() + " (supported: 4..11)")
 	}
 	var estimate: I64 = 4 + 32 + 32 + req.rackId.Len()
 	var ei: I64 = 0
@@ -1169,7 +1169,7 @@ pub fun ForEachFetchRecord(part: FetchPartitionResult, cb: (Record) -> Unit) {
 fun DecodeFetchResponseInternal(apiVersion: I16, payload: List[U8], flattenRecords: Bool, maxFrameBytes: I64) -> FetchResponse ! String {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion < 4 as I16 || apiVersion > 11 as I16 {
-		return .Err("kafka: unsupported Fetch version " + I64ToString(apiVersion as I64) + " (supported: 4..11)")
+		return .Err("kafka: unsupported Fetch version " + (apiVersion as I64).ToString() + " (supported: 4..11)")
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
@@ -1358,7 +1358,7 @@ pub struct ListOffsetsResponse {
 /// Encodes a framed `ListOffsets` request (v1–v5).
 fun EncodeListOffsetsRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: ListOffsetsRequest, maxFrameBytes: I64) -> List[U8] ! String {
 	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
-		return .Err("kafka: unsupported ListOffsets version " + I64ToString(apiVersion as I64) + " (supported: 1..5)")
+		return .Err("kafka: unsupported ListOffsets version " + (apiVersion as I64).ToString() + " (supported: 1..5)")
 	}
 	var estimate: I64 = 4 + 32 + 16
 	var ei: I64 = 0
@@ -1413,7 +1413,7 @@ pub fun EncodeListOffsetsRequestWithMaxFrameBytes(apiVersion: I16, correlationId
 fun DecodeListOffsetsResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> ListOffsetsResponse ! String {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
-		return .Err("kafka: unsupported ListOffsets version " + I64ToString(apiVersion as I64) + " (supported: 1..5)")
+		return .Err("kafka: unsupported ListOffsets version " + (apiVersion as I64).ToString() + " (supported: 1..5)")
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
@@ -1495,7 +1495,7 @@ pub struct FindCoordinatorResponse {
 /// Encodes a framed `FindCoordinator` request (v0–v2).
 fun EncodeFindCoordinatorRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: FindCoordinatorRequest, maxFrameBytes: I64) -> List[U8] ! String {
 	if apiVersion < 0 as I16 || apiVersion > 2 as I16 {
-		return .Err("kafka: unsupported FindCoordinator version " + I64ToString(apiVersion as I64) + " (supported: 0..2)")
+		return .Err("kafka: unsupported FindCoordinator version " + (apiVersion as I64).ToString() + " (supported: 0..2)")
 	}
 	var w = WireWriter.NewFramedWithCapacity(4 + 32 + req.key.Len())
 	let hdr = RequestHeader.New(API_FIND_COORDINATOR, apiVersion, correlationId, clientId)
@@ -1523,7 +1523,7 @@ pub fun EncodeFindCoordinatorRequestWithMaxFrameBytes(apiVersion: I16, correlati
 fun DecodeFindCoordinatorResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> FindCoordinatorResponse ! String {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion < 0 as I16 || apiVersion > 2 as I16 {
-		return .Err("kafka: unsupported FindCoordinator version " + I64ToString(apiVersion as I64) + " (supported: 0..2)")
+		return .Err("kafka: unsupported FindCoordinator version " + (apiVersion as I64).ToString() + " (supported: 0..2)")
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
@@ -1609,7 +1609,7 @@ pub struct OffsetCommitResponse {
 /// Encodes a framed `OffsetCommit` request (v2–v7).
 fun EncodeOffsetCommitRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: OffsetCommitRequest, maxFrameBytes: I64) -> List[U8] ! String {
 	if apiVersion < 2 as I16 || apiVersion > 7 as I16 {
-		return .Err("kafka: unsupported OffsetCommit version " + I64ToString(apiVersion as I64) + " (supported: 2..7)")
+		return .Err("kafka: unsupported OffsetCommit version " + (apiVersion as I64).ToString() + " (supported: 2..7)")
 	}
 	var estimate: I64 = 4 + 32 + 32 + req.groupId.Len() + req.memberId.Len()
 	if let .Some(gi) = req.groupInstanceId {
@@ -1681,7 +1681,7 @@ pub fun EncodeOffsetCommitRequestWithMaxFrameBytes(apiVersion: I16, correlationI
 fun DecodeOffsetCommitResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> OffsetCommitResponse ! String {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion < 2 as I16 || apiVersion > 7 as I16 {
-		return .Err("kafka: unsupported OffsetCommit version " + I64ToString(apiVersion as I64) + " (supported: 2..7)")
+		return .Err("kafka: unsupported OffsetCommit version " + (apiVersion as I64).ToString() + " (supported: 2..7)")
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
@@ -1766,7 +1766,7 @@ pub struct OffsetFetchResponse {
 /// Encodes a framed `OffsetFetch` request (v1–v5).
 fun EncodeOffsetFetchRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: OffsetFetchRequest, maxFrameBytes: I64) -> List[U8] ! String {
 	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
-		return .Err("kafka: unsupported OffsetFetch version " + I64ToString(apiVersion as I64) + " (supported: 1..5)")
+		return .Err("kafka: unsupported OffsetFetch version " + (apiVersion as I64).ToString() + " (supported: 1..5)")
 	}
 	var estimate: I64 = 4 + 32 + 16 + req.groupId.Len()
 	if let .Some(ts) = req.topics {
@@ -1826,7 +1826,7 @@ pub fun EncodeOffsetFetchRequestWithMaxFrameBytes(apiVersion: I16, correlationId
 fun DecodeOffsetFetchResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> OffsetFetchResponse ! String {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
-		return .Err("kafka: unsupported OffsetFetch version " + I64ToString(apiVersion as I64) + " (supported: 1..5)")
+		return .Err("kafka: unsupported OffsetFetch version " + (apiVersion as I64).ToString() + " (supported: 1..5)")
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
