@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import core.cpu
 import std.testing
 
 fun ExpectCorruptCodecError(t: ^testing.Test, label: String, e: KafkaError) {
@@ -1456,7 +1457,7 @@ fun TestCrc32cSlicingBy4LargeAndUnalignedRegression(t: ^testing.Test) {
 	}
 	t.Equal(crc, full)
 
-	// String path (slicing-by-4 over ByteAt) matches List path.
+	// String path (slicing-by-4 / hardware over Bytes) matches List path.
 	let sb = StringBuilder.New()
 	i = 0
 	for i < 20000 {
@@ -1466,6 +1467,101 @@ fun TestCrc32cSlicingBy4LargeAndUnalignedRegression(t: ^testing.Test) {
 	let longStr = sb.Build()
 	t.Equal(Crc32cString(longStr), Crc32c(StringToBytes(longStr)))
 	t.Equal(Crc32cString(longStr), Crc32cReferenceBitwise(StringToBytes(longStr), 0, longStr.Len()))
+}
+
+@Test
+fun TestCrc32cDifferentialHwVsTableFallback(t: ^testing.Test) {
+	// Differential check: core.cpu.Crc32cSlice, public Crc32c*, static table
+	// fallback, and bitwise reference must agree across lengths, alignments,
+	// clamping bounds, non-zero seeds, and UTF-8 strings.
+	let sizes: List[I64] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 255, 256, 257, 1023, 1024, 4096, 65537]
+	let bigLen: I64 = 65537
+	let data = List[U8].WithCapacity(bigLen)
+	var i: I64 = 0
+	for i < bigLen {
+		data.Push((i * 197 + 53 & 255) as U8)
+		i += 1
+	}
+	let seeds: List[U32] = [0u32, 1u32, 0x12345678u32, 0xDEADBEEFu32, 0xFFFFFFFFu32]
+
+	var si: I64 = 0
+	for si < sizes.Len() {
+		let n = sizes[si]
+		let slice = data.AsSlice()[0..n]
+		var ki: I64 = 0
+		for ki < seeds.Len() {
+			let seed = seeds[ki]
+			let want = Crc32cUpdateTable(seed, data, 0, n)
+			t.Equal(Crc32cUpdate(seed, data, 0, n), want)
+			t.Equal(cpu.Crc32cSlice(seed, slice), want)
+			ki += 1
+		}
+		t.Equal(Crc32cRange(data, 0, n), Crc32cUpdateTable(0u32, data, 0, n))
+		t.Equal(Crc32c(SliceBytes(data, 0, n)), Crc32cUpdateTable(0u32, data, 0, n))
+		si += 1
+	}
+
+	// Unaligned start/end slices crossing 4-byte and 8-byte boundaries.
+	let starts: List[I64] = [-5, 0, 1, 2, 3, 4, 5, 7, 8, 9, 13, 65530, 65537, 70000]
+	let ends: List[I64] = [-1, 0, 1, 7, 8, 15, 16, 17, 65535, 65537, 99999]
+	var ai: I64 = 0
+	for ai < starts.Len() {
+		let st = starts[ai]
+		var ei: I64 = 0
+		for ei < ends.Len() {
+			let en = ends[ei]
+			let want = Crc32cUpdateTable(0xA5A55A5Au32, data, st, en)
+			t.Equal(Crc32cUpdate(0xA5A55A5Au32, data, st, en), want)
+			ei += 1
+		}
+		ai += 1
+	}
+
+	// Streaming multi-chunk update matches table fallback and one-shot.
+	var crcDispatch: U32 = 0u32
+	var crcTable: U32 = 0u32
+	var crcCpu: U32 = 0u32
+	let steps: List[I64] = [1, 2, 3, 7, 8, 9, 15, 16, 33, 127, 1025, 4097]
+	var pos: I64 = 0
+	var stepIdx: I64 = 0
+	for pos < data.Len() {
+		let step = steps[stepIdx % steps.Len()]
+		let en = if pos + step < data.Len() { pos + step } else { data.Len() }
+		crcDispatch = Crc32cUpdate(crcDispatch, data, pos, en)
+		crcTable = Crc32cUpdateTable(crcTable, data, pos, en)
+		crcCpu = cpu.Crc32cSlice(crcCpu, data.AsSlice()[pos..en])
+		pos = en
+		stepIdx += 1
+	}
+	let fullRef = Crc32cReferenceBitwise(data, 0, data.Len())
+	t.Equal(crcDispatch, fullRef)
+	t.Equal(crcTable, fullRef)
+	t.Equal(crcCpu, fullRef)
+
+	// String path (including empty, short, unaligned, and UTF-8 multibyte).
+	let samples: List[String] = ["", "a", "ab", "abc", "abcd", "123456789", "The quick brown fox jumps over the lazy dog", "kafka-crc32c-你好世界-🚀"]
+	var li: I64 = 0
+	for li < samples.Len() {
+		let s = samples[li]
+		let tableCrc = Crc32cStringTable(s)
+		t.Equal(Crc32cString(s), tableCrc)
+		t.Equal(cpu.Crc32cSlice(0u32, s.Bytes()), tableCrc)
+		t.Equal(Crc32c(StringToBytes(s)), tableCrc)
+		li += 1
+	}
+
+	// Verify RecordBatch v2 CRC32C agrees across all three implementations.
+	let batch = RecordBatch.FromRecords([Record.FromStrings("k0", "payload-for-crc32c-verification").WithHeader("h", "v"), Record.FromStrings("k1", "second-record-0123456789abcdef")], 1710000000000)
+	let encoded = batch.Encode()
+	let batchTableCrc = Crc32cUpdateTable(0u32, encoded, 21, encoded.Len())
+	let batchCpuCrc = cpu.Crc32cSlice(0u32, encoded.AsSlice()[21..encoded.Len()])
+	let batchBitCrc = Crc32cReferenceBitwise(encoded, 21, encoded.Len())
+	t.Equal(batchTableCrc, batchBitCrc)
+	t.Equal(batchCpuCrc, batchBitCrc)
+	match DecodeRecordBatch(encoded) {
+		.Ok(dec) => t.Equal(dec.crc, batchBitCrc)
+		.Err(e) => t.Fail("DecodeRecordBatch failed: " + e)
+	}
 }
 
 @Test
