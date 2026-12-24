@@ -56,9 +56,9 @@ pub struct CreateTopicsResponse {
 }
 
 /// Encodes a framed `CreateTopics` request (v0 or v3).
-fun EncodeCreateTopicsRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: CreateTopicsRequest, maxFrameBytes: I64) -> List[U8] ! String {
+fun EncodeCreateTopicsRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: CreateTopicsRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
 	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
-		return .Err("kafka: unsupported CreateTopics version " + (apiVersion as I64).ToString() + " (supported: 0, 3)")
+		return .Err(KafkaError.Codec("kafka: unsupported CreateTopics version " + (apiVersion as I64).ToString() + " (supported: 0, 3)"))
 	}
 	var estimate: I64 = 4 + 32 + 8
 	var ei: I64 = 0
@@ -125,22 +125,19 @@ fun EncodeCreateTopicsRequestInternal(apiVersion: I16, correlationId: I32, clien
 	FinishKafkaFrameWithLimit(var w, maxFrameBytes)
 }
 
-pub fun EncodeCreateTopicsRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: CreateTopicsRequest) -> List[U8] ! String {
+pub fun EncodeCreateTopicsRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: CreateTopicsRequest) -> List[U8] ! KafkaError {
 	EncodeCreateTopicsRequestInternal(apiVersion, correlationId, clientId, req, DEFAULT_MAX_FRAME_BYTES)
 }
 
 pub fun EncodeCreateTopicsRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: ?String, req: CreateTopicsRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
-	match EncodeCreateTopicsRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes) {
-		.Ok(v) => .Ok(v)
-		.Err(e) => .Err(KafkaError.Codec(e))
-	}
+	EncodeCreateTopicsRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes)
 }
 
 /// Decodes a `CreateTopics` response (v0 or v3) from unframed payload bytes.
-fun DecodeCreateTopicsResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> CreateTopicsResponse ! String {
+fun DecodeCreateTopicsResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> CreateTopicsResponse ! KafkaError {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
-		return .Err("kafka: unsupported CreateTopics version " + (apiVersion as I64).ToString() + " (supported: 0, 3)")
+		return .Err(KafkaError.Codec("kafka: unsupported CreateTopics version " + (apiVersion as I64).ToString() + " (supported: 0, 3)"))
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
@@ -171,15 +168,12 @@ fun DecodeCreateTopicsResponseInternal(apiVersion: I16, payload: List[U8], maxFr
 	})
 }
 
-pub fun DecodeCreateTopicsResponse(apiVersion: I16, payload: List[U8]) -> CreateTopicsResponse ! String {
+pub fun DecodeCreateTopicsResponse(apiVersion: I16, payload: List[U8]) -> CreateTopicsResponse ! KafkaError {
 	DecodeCreateTopicsResponseInternal(apiVersion, payload, DEFAULT_MAX_FRAME_BYTES)
 }
 
 pub fun DecodeCreateTopicsResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> CreateTopicsResponse ! KafkaError {
-	match DecodeCreateTopicsResponseInternal(apiVersion, payload, maxFrameBytes) {
-		.Ok(v) => .Ok(v)
-		.Err(e) => .Err(KafkaError.Codec(e))
-	}
+	DecodeCreateTopicsResponseInternal(apiVersion, payload, maxFrameBytes)
 }
 
 /// Request payload for `DeleteTopics` (v0 or v3).
@@ -202,9 +196,9 @@ pub struct DeleteTopicsResponse {
 }
 
 /// Encodes a framed `DeleteTopics` request (v0 or v3).
-fun EncodeDeleteTopicsRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: DeleteTopicsRequest, maxFrameBytes: I64) -> List[U8] ! String {
+fun EncodeDeleteTopicsRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: DeleteTopicsRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
 	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
-		return .Err("kafka: unsupported DeleteTopics version " + (apiVersion as I64).ToString() + " (supported: 0, 3)")
+		return .Err(KafkaError.Codec("kafka: unsupported DeleteTopics version " + (apiVersion as I64).ToString() + " (supported: 0, 3)"))
 	}
 	var estimate: I64 = 4 + 32 + 8 + req.topicNames.Len() * 4
 	var ei: I64 = 0
@@ -226,22 +220,19 @@ fun EncodeDeleteTopicsRequestInternal(apiVersion: I16, correlationId: I32, clien
 	FinishKafkaFrameWithLimit(var w, maxFrameBytes)
 }
 
-pub fun EncodeDeleteTopicsRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: DeleteTopicsRequest) -> List[U8] ! String {
+pub fun EncodeDeleteTopicsRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: DeleteTopicsRequest) -> List[U8] ! KafkaError {
 	EncodeDeleteTopicsRequestInternal(apiVersion, correlationId, clientId, req, DEFAULT_MAX_FRAME_BYTES)
 }
 
 pub fun EncodeDeleteTopicsRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: ?String, req: DeleteTopicsRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
-	match EncodeDeleteTopicsRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes) {
-		.Ok(v) => .Ok(v)
-		.Err(e) => .Err(KafkaError.Codec(e))
-	}
+	EncodeDeleteTopicsRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes)
 }
 
 /// Decodes a `DeleteTopics` response (v0 or v3) from unframed payload bytes.
-fun DecodeDeleteTopicsResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> DeleteTopicsResponse ! String {
+fun DecodeDeleteTopicsResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> DeleteTopicsResponse ! KafkaError {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion != 0 as I16 && apiVersion != 3 as I16 {
-		return .Err("kafka: unsupported DeleteTopics version " + (apiVersion as I64).ToString() + " (supported: 0, 3)")
+		return .Err(KafkaError.Codec("kafka: unsupported DeleteTopics version " + (apiVersion as I64).ToString() + " (supported: 0, 3)"))
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
@@ -268,15 +259,12 @@ fun DecodeDeleteTopicsResponseInternal(apiVersion: I16, payload: List[U8], maxFr
 	})
 }
 
-pub fun DecodeDeleteTopicsResponse(apiVersion: I16, payload: List[U8]) -> DeleteTopicsResponse ! String {
+pub fun DecodeDeleteTopicsResponse(apiVersion: I16, payload: List[U8]) -> DeleteTopicsResponse ! KafkaError {
 	DecodeDeleteTopicsResponseInternal(apiVersion, payload, DEFAULT_MAX_FRAME_BYTES)
 }
 
 pub fun DecodeDeleteTopicsResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> DeleteTopicsResponse ! KafkaError {
-	match DecodeDeleteTopicsResponseInternal(apiVersion, payload, maxFrameBytes) {
-		.Ok(v) => .Ok(v)
-		.Err(e) => .Err(KafkaError.Codec(e))
-	}
+	DecodeDeleteTopicsResponseInternal(apiVersion, payload, maxFrameBytes)
 }
 
 // ============================================================================
@@ -326,9 +314,9 @@ pub struct ProduceResponse {
 }
 
 /// Encodes a framed `Produce` request (v3–v7).
-fun EncodeProduceRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: ProduceRequest, maxFrameBytes: I64) -> List[U8] ! String {
+fun EncodeProduceRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: ProduceRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
 	if apiVersion < 3 as I16 || apiVersion > 7 as I16 {
-		return .Err("kafka: unsupported Produce version " + (apiVersion as I64).ToString() + " (supported: 3..7)")
+		return .Err(KafkaError.Codec("kafka: unsupported Produce version " + (apiVersion as I64).ToString() + " (supported: 3..7)"))
 	}
 	var estimate: I64 = 4 + 32 + 32
 	if let .Some(tx) = req.transactionalId {
@@ -371,22 +359,19 @@ fun EncodeProduceRequestInternal(apiVersion: I16, correlationId: I32, clientId: 
 	FinishKafkaFrameWithLimit(var w, maxFrameBytes)
 }
 
-pub fun EncodeProduceRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: ProduceRequest) -> List[U8] ! String {
+pub fun EncodeProduceRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: ProduceRequest) -> List[U8] ! KafkaError {
 	EncodeProduceRequestInternal(apiVersion, correlationId, clientId, req, DEFAULT_MAX_FRAME_BYTES)
 }
 
 pub fun EncodeProduceRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: ?String, req: ProduceRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
-	match EncodeProduceRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes) {
-		.Ok(v) => .Ok(v)
-		.Err(e) => .Err(KafkaError.Codec(e))
-	}
+	EncodeProduceRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes)
 }
 
 /// Decodes a `Produce` response (v3–v7) from unframed payload bytes.
-fun DecodeProduceResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> ProduceResponse ! String {
+fun DecodeProduceResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> ProduceResponse ! KafkaError {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion < 3 as I16 || apiVersion > 7 as I16 {
-		return .Err("kafka: unsupported Produce version " + (apiVersion as I64).ToString() + " (supported: 3..7)")
+		return .Err(KafkaError.Codec("kafka: unsupported Produce version " + (apiVersion as I64).ToString() + " (supported: 3..7)"))
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
@@ -429,15 +414,12 @@ fun DecodeProduceResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBy
 	})
 }
 
-pub fun DecodeProduceResponse(apiVersion: I16, payload: List[U8]) -> ProduceResponse ! String {
+pub fun DecodeProduceResponse(apiVersion: I16, payload: List[U8]) -> ProduceResponse ! KafkaError {
 	DecodeProduceResponseInternal(apiVersion, payload, DEFAULT_MAX_FRAME_BYTES)
 }
 
 pub fun DecodeProduceResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> ProduceResponse ! KafkaError {
-	match DecodeProduceResponseInternal(apiVersion, payload, maxFrameBytes) {
-		.Ok(v) => .Ok(v)
-		.Err(e) => .Err(KafkaError.Codec(e))
-	}
+	DecodeProduceResponseInternal(apiVersion, payload, maxFrameBytes)
 }
 
 // ============================================================================

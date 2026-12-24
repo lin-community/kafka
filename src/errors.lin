@@ -406,41 +406,159 @@ def KafkaErrorCode: Eq {
 	}
 }
 
+/// Structured error category for `KafkaError`.
+pub enum KafkaErrorKind {
+	InvalidInput
+	InvalidConfig
+	Protocol
+	LimitExceeded
+	Timeout
+	Io
+	Closed
+	Internal
+}
+
+def KafkaErrorKind: Eq, ToString {
+	pub fun Eq(self, other: KafkaErrorKind) -> Bool {
+		match self {
+			.InvalidInput => match other {
+				.InvalidInput => true
+				_ => false
+			}
+			.InvalidConfig => match other {
+				.InvalidConfig => true
+				_ => false
+			}
+			.Protocol => match other {
+				.Protocol => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Timeout => match other {
+				.Timeout => true
+				_ => false
+			}
+			.Io => match other {
+				.Io => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+			.Internal => match other {
+				.Internal => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.InvalidConfig => "invalid_config"
+			.Protocol => "protocol"
+			.LimitExceeded => "limit_exceeded"
+			.Timeout => "timeout"
+			.Io => "io"
+			.Closed => "closed"
+			.Internal => "internal"
+		}
+	}
+}
+
 /// Structured Kafka client or broker protocol error.
 pub struct KafkaError {
+	pub kind: KafkaErrorKind = .Internal
 	pub code: KafkaErrorCode
 	pub message: String
 	pub isProtocolError: Bool
 }
 
 def KafkaError {
+	/// Constructs a structured `KafkaError` with an explicit `KafkaErrorKind` and message.
+	pub fun New(kind: KafkaErrorKind, message: String) -> KafkaError {
+		let code: KafkaErrorCode = match kind {
+			.Io => .NetworkException
+			.Closed => .NetworkException
+			.Timeout => .RequestTimedOut
+			.Protocol => .CorruptMessage
+			.LimitExceeded => .CorruptMessage
+			_ => .None
+		}
+		KafkaError{
+			kind: kind
+			code: code
+			message: message
+			isProtocolError: false
+		}
+	}
+
 	/// Constructs a client/transport/codec error (`isProtocolError = false`).
 	pub fun Client(message: String) -> KafkaError {
-		KafkaError{ code: .None; message: message; isProtocolError: false }
+		KafkaError{
+			kind: .InvalidInput
+			code: .None
+			message: message
+			isProtocolError: false
+		}
 	}
 
 	/// Constructs a broker protocol error with a canonical `KafkaErrorCode`.
 
 	pub fun Protocol(code: KafkaErrorCode, message: String) -> KafkaError {
 		let msg = if message == "" { "kafka: broker error " + code.Name() + " (" + (code.Code() as I64).ToString() + ")" } else { message }
-		KafkaError{ code: code; message: msg; isProtocolError: true }
+		KafkaError{
+			kind: .Protocol
+			code: code
+			message: msg
+			isProtocolError: true
+		}
 	}
 
 	/// Constructs a broker protocol error from a raw `INT16` wire code and context label.
 	pub fun FromWireCode(rawCode: I16, context: String) -> KafkaError {
 		let ec = KafkaErrorCode.FromCode(rawCode)
 		let msg = context + ": " + ec.Name() + " (" + (rawCode as I64).ToString() + ")"
-		KafkaError{ code: ec; message: msg; isProtocolError: true }
+		KafkaError{
+			kind: .Protocol
+			code: ec
+			message: msg
+			isProtocolError: true
+		}
 	}
 
 	/// Constructs a wire-codec error preserving a structured `KafkaErrorCode.CorruptMessage` context when needed.
 	pub fun Codec(message: String) -> KafkaError {
-		KafkaError{ code: .CorruptMessage; message: message; isProtocolError: false }
+		KafkaError{
+			kind: .Protocol
+			code: .CorruptMessage
+			message: message
+			isProtocolError: false
+		}
+	}
+
+	/// Constructs a size-limit error preserving `KafkaErrorCode.CorruptMessage`.
+	pub fun Limit(message: String) -> KafkaError {
+		KafkaError{
+			kind: .LimitExceeded
+			code: .CorruptMessage
+			message: message
+			isProtocolError: false
+		}
 	}
 
 	/// Constructs a network/transport error (`isProtocolError = false`).
 	pub fun Transport(message: String) -> KafkaError {
-		KafkaError{ code: .NetworkException; message: message; isProtocolError: false }
+		KafkaError{
+			kind: .Io
+			code: .NetworkException
+			message: message
+			isProtocolError: false
+		}
 	}
 
 	/// Returns the structured broker `KafkaErrorCode` if this error carries a non-success code,
@@ -456,12 +574,16 @@ def KafkaError {
 	}
 }
 
-def KafkaError: ToString {
+def KafkaError: Eq, ToString {
+	pub fun Eq(self, other: KafkaError) -> Bool {
+		self.kind == other.kind && self.code == other.code && self.message == other.message && self.isProtocolError == other.isProtocolError
+	}
+
 	/// Formats this error as a human-readable string.
 	pub fun ToString(self) -> String {
 		if self.isProtocolError {
 			return "[" + self.code.Name() + "(" + (self.code.Code() as I64).ToString() + ")] " + self.message
 		}
-		self.message
+		self.kind.ToString() + ": " + self.message
 	}
 }

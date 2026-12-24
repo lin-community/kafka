@@ -1,6 +1,6 @@
 [package]
 name = "kafka"
-version = "0.2.2"
+version = "0.3.0"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin Apache Kafka binary wire protocol client with CRC32C, RecordBatch v2, Produce/Fetch/Metadata/Admin/Consumer-Group APIs, and Producer/Consumer helpers."
@@ -8,4 +8,4 @@ description_zh = "纯 Lin 实现的 Apache Kafka 二进制线协议客户端，�
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/tls" = ">=0.2.0"
+"lin-community/tls" = ">=0.3.6"

@@ -149,9 +149,9 @@ def ApiVersionsResponse {
 }
 
 /// Encodes a framed `ApiVersions` request (v0–v3).
-fun EncodeApiVersionsRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: ApiVersionsRequest, maxFrameBytes: I64) -> List[U8] ! String {
+fun EncodeApiVersionsRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: ApiVersionsRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
 	if apiVersion < 0 as I16 || apiVersion > 3 as I16 {
-		return .Err("kafka: unsupported ApiVersions request version " + (apiVersion as I64).ToString())
+		return .Err(KafkaError.Codec("kafka: unsupported ApiVersions request version " + (apiVersion as I64).ToString()))
 	}
 	var w = WireWriter.NewFramedWithCapacity(4 + 48 + req.clientSoftwareName.Len() + req.clientSoftwareVersion.Len())
 	let hdr = RequestHeader.New(API_API_VERSIONS, apiVersion, correlationId, clientId)
@@ -164,22 +164,19 @@ fun EncodeApiVersionsRequestInternal(apiVersion: I16, correlationId: I32, client
 	FinishKafkaFrameWithLimit(var w, maxFrameBytes)
 }
 
-pub fun EncodeApiVersionsRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: ApiVersionsRequest) -> List[U8] ! String {
+pub fun EncodeApiVersionsRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: ApiVersionsRequest) -> List[U8] ! KafkaError {
 	EncodeApiVersionsRequestInternal(apiVersion, correlationId, clientId, req, DEFAULT_MAX_FRAME_BYTES)
 }
 
 pub fun EncodeApiVersionsRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: ?String, req: ApiVersionsRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
-	match EncodeApiVersionsRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes) {
-		.Ok(v) => .Ok(v)
-		.Err(e) => .Err(KafkaError.Codec(e))
-	}
+	EncodeApiVersionsRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes)
 }
 
 /// Decodes an `ApiVersions` response body (including ResponseHeader v0) from unframed payload bytes.
-fun DecodeApiVersionsResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> ApiVersionsResponse ! String {
+fun DecodeApiVersionsResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> ApiVersionsResponse ! KafkaError {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion < 0 as I16 || apiVersion > 3 as I16 {
-		return .Err("kafka: unsupported ApiVersions response version " + (apiVersion as I64).ToString())
+		return .Err(KafkaError.Codec("kafka: unsupported ApiVersions response version " + (apiVersion as I64).ToString()))
 	}
 	var r = WireReader.New(payload)
 	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
@@ -229,15 +226,12 @@ fun DecodeApiVersionsResponseInternal(apiVersion: I16, payload: List[U8], maxFra
 	})
 }
 
-pub fun DecodeApiVersionsResponse(apiVersion: I16, payload: List[U8]) -> ApiVersionsResponse ! String {
+pub fun DecodeApiVersionsResponse(apiVersion: I16, payload: List[U8]) -> ApiVersionsResponse ! KafkaError {
 	DecodeApiVersionsResponseInternal(apiVersion, payload, DEFAULT_MAX_FRAME_BYTES)
 }
 
 pub fun DecodeApiVersionsResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> ApiVersionsResponse ! KafkaError {
-	match DecodeApiVersionsResponseInternal(apiVersion, payload, maxFrameBytes) {
-		.Ok(v) => .Ok(v)
-		.Err(e) => .Err(KafkaError.Codec(e))
-	}
+	DecodeApiVersionsResponseInternal(apiVersion, payload, maxFrameBytes)
 }
 
 // ============================================================================
@@ -328,9 +322,9 @@ def MetadataResponse {
 }
 
 /// Encodes a framed `Metadata` request (v1, v4, or v9).
-fun EncodeMetadataRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: MetadataRequest, maxFrameBytes: I64) -> List[U8] ! String {
+fun EncodeMetadataRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: MetadataRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
 	if apiVersion != 1 as I16 && apiVersion != 4 as I16 && apiVersion != 9 as I16 {
-		return .Err("kafka: unsupported Metadata version " + (apiVersion as I64).ToString() + " (supported: 1, 4, 9)")
+		return .Err(KafkaError.Codec("kafka: unsupported Metadata version " + (apiVersion as I64).ToString() + " (supported: 1, 4, 9)"))
 	}
 	var estimate: I64 = 4 + 32 + 16
 	if let .Some(cid) = clientId {
@@ -384,18 +378,15 @@ fun EncodeMetadataRequestInternal(apiVersion: I16, correlationId: I32, clientId:
 	FinishKafkaFrameWithLimit(var w, maxFrameBytes)
 }
 
-pub fun EncodeMetadataRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: MetadataRequest) -> List[U8] ! String {
+pub fun EncodeMetadataRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: MetadataRequest) -> List[U8] ! KafkaError {
 	EncodeMetadataRequestInternal(apiVersion, correlationId, clientId, req, DEFAULT_MAX_FRAME_BYTES)
 }
 
 pub fun EncodeMetadataRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: ?String, req: MetadataRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
-	match EncodeMetadataRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes) {
-		.Ok(v) => .Ok(v)
-		.Err(e) => .Err(KafkaError.Codec(e))
-	}
+	EncodeMetadataRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes)
 }
 
-fun ReadI32List(var r: WireReader, flexible: Bool) -> List[I32] ! String {
+fun ReadI32List(var r: WireReader, flexible: Bool) -> List[I32] ! KafkaError {
 	let count = if flexible { try r.ReadCompactArrayLen() } else { try r.ReadArrayLen() }
 	let out = List[I32].WithCapacity(DecodeCapacity(count, r.Remaining(), 4))
 	var i: I64 = 0
@@ -407,10 +398,10 @@ fun ReadI32List(var r: WireReader, flexible: Bool) -> List[I32] ! String {
 }
 
 /// Decodes a `Metadata` response (v1, v4, or v9) from unframed payload bytes.
-fun DecodeMetadataResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> MetadataResponse ! String {
+fun DecodeMetadataResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> MetadataResponse ! KafkaError {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion != 1 as I16 && apiVersion != 4 as I16 && apiVersion != 9 as I16 {
-		return .Err("kafka: unsupported Metadata version " + (apiVersion as I64).ToString() + " (supported: 1, 4, 9)")
+		return .Err(KafkaError.Codec("kafka: unsupported Metadata version " + (apiVersion as I64).ToString() + " (supported: 1, 4, 9)"))
 	}
 	let flexible = apiVersion >= 9 as I16
 	var r = WireReader.New(payload)
@@ -523,15 +514,12 @@ fun DecodeMetadataResponseInternal(apiVersion: I16, payload: List[U8], maxFrameB
 	})
 }
 
-pub fun DecodeMetadataResponse(apiVersion: I16, payload: List[U8]) -> MetadataResponse ! String {
+pub fun DecodeMetadataResponse(apiVersion: I16, payload: List[U8]) -> MetadataResponse ! KafkaError {
 	DecodeMetadataResponseInternal(apiVersion, payload, DEFAULT_MAX_FRAME_BYTES)
 }
 
 pub fun DecodeMetadataResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> MetadataResponse ! KafkaError {
-	match DecodeMetadataResponseInternal(apiVersion, payload, maxFrameBytes) {
-		.Ok(v) => .Ok(v)
-		.Err(e) => .Err(KafkaError.Codec(e))
-	}
+	DecodeMetadataResponseInternal(apiVersion, payload, maxFrameBytes)
 }
 
 // ============================================================================

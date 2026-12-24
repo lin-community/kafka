@@ -33,7 +33,7 @@ Pure-Lin Apache Kafka binary wire protocol client for the [Lin](https://github.c
 
 ```toml
 [dependencies]
-"lin-community/kafka" = "0.1.4"
+"lin-community/kafka" = "0.3.0"
 ```
 
 ```bash
@@ -142,8 +142,9 @@ docker rm -f redpanda-test
 
 ## Error Handling & Frame Size Limits
 
-- **Structured errors**: `KafkaError` carries a `KafkaErrorCode` and `isProtocolError` flag. `ErrorCode()` returns `?KafkaErrorCode` — `.None` when the code is success/absent (never `.Some(.None)`), `.Some(code)` for broker protocol errors and unknown server codes (`KafkaErrorCode.Unknown(code)`).
-- **Structured protocol variants**: The legacy protocol/wire exports (`Encode*`/`Decode*`, `DecodeRecordBatch*`, `UnframeKafkaPacket`) remain `! String` for source compatibility. All client/internal paths use the additive `*WithError` variants (`Encode*WithError`, `Decode*WithError`, `DecodeRecordBatch*WithError`, `UnframeKafkaPacketWithError`), which return `KafkaError` with `KafkaErrorCode.CorruptMessage` (`isProtocolError == false`) for codec, version, truncated, negative, or oversized-frame failures.
+- **Structured errors (`KafkaError` + `KafkaErrorKind`)**: All public fallible APIs (wire reader, RecordBatch decoder, protocol encoders/decoders, TLS handshake, and client helpers) return `! KafkaError` with zero bare `! String` exports. `KafkaError` carries `kind: KafkaErrorKind` (`InvalidInput`, `InvalidConfig`, `Protocol`, `LimitExceeded`, `Timeout`, `Io`, `Closed`, `Internal`; implements `Eq` and `ToString`), `code: KafkaErrorCode`, `message: String`, and `isProtocolError: Bool`. `ErrorCode()` returns `?KafkaErrorCode` — `.None` when the code is success/absent (never `.Some(.None)`), `.Some(code)` for broker protocol errors and unknown server codes (`KafkaErrorCode.Unknown(code)`).
+- **Compatibility `*WithError` / `*WithMaxFrameBytes` helpers**: Existing `*WithError` and `*WithMaxFrameBytes` exports remain available and delegate directly to the primary `! KafkaError` APIs. Codec, version, truncated, negative, and oversized-frame failures preserve `KafkaErrorCode.CorruptMessage` (`isProtocolError == false`).
+- **TLS 1.3 (`tls >= 0.3.6`)**: Uses `tls` `*Typed` APIs (`HandshakeTyped`, `AddRootCaPemTyped`, `ReadTyped`, `WriteAllTyped`), mapping `tls.TlsErrorKind` directly into `KafkaErrorKind` without string parsing.
 - **Frame size limit**: `DEFAULT_MAX_FRAME_BYTES` is `104857600` bytes (100 MiB, matching Kafka's default `socket.request.max.bytes`). `KafkaConfig.maxFrameBytes` configures the limit per client (`WithMaxFrameBytes(...)`; `0` falls back to the default for struct-literal compatibility, see `EffectiveMaxFrameBytes()`), and the effective limit flows into client request encoding, response decoding, unframing, and RecordBatch decoding (including limits above 100 MiB via the additive `*WithMaxFrameBytes` protocol/RecordBatch helpers). Outgoing frames are validated before writing — both the embedded 4-byte length prefix and the actual payload boundary (`ValidateKafkaFramedPacket`) — incoming frames are rejected before slicing/allocating payload bytes, and protocol/RecordBatch decoders validate message and batch lengths (`ValidateKafkaFrameLength`, `ValidateKafkaMessageSize`, `FrameKafkaPacketWithLimit`).
 
 ## Known Limitations

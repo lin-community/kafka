@@ -1838,10 +1838,10 @@ fun TestClientIPv6LoopbackRoundTrip(t: ^testing.Test) {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestLoopbackTlsSelfSignedEd25519Handshake(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("self-signed config failed: " + e)
+			t.Fail("self-signed config failed: " + e.ToString())
 			return
 		}
 	}
@@ -1862,7 +1862,7 @@ fun TestLoopbackTlsSelfSignedEd25519Handshake(t: ^testing.Test) {
 			.Ok(c) => c
 			.Err(_) => return false
 		}
-		var conn = match tls.TlsServer.Accept(tcp, srvCfg) {
+		var conn = match tls.TlsServer.AcceptTyped(tcp, srvCfg) {
 			.Ok(s) => s
 			.Err(_) => {
 				var c = tcp
@@ -1944,7 +1944,7 @@ fun TestTlsRejectsWithConfig(t: ^testing.Test, srvCfg: tls.TlsServerConfig, cfg:
 			.Ok(c) => c
 			.Err(_) => return false
 		}
-		match tls.TlsServer.Accept(tcp, srvCfg) {
+		match tls.TlsServer.AcceptTyped(tcp, srvCfg) {
 			.Ok(s) => {
 				var c = s
 				c.Close()
@@ -1975,10 +1975,10 @@ fun TestTlsRejectsWithConfig(t: ^testing.Test, srvCfg: tls.TlsServerConfig, cfg:
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestTlsRejectsBadCertAndHostnameMismatch(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
-			t.Fail("self-signed config failed: " + e)
+			t.Fail("self-signed config failed: " + e.ToString())
 			return
 		}
 	}

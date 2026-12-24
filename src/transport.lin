@@ -18,14 +18,41 @@ pub enum Transport {
 	Tls(tls.TlsStream)
 }
 
-fun TransportTlsIoError(msg: String) -> io.IoError {
+fun TransportTlsIoError(err: tls.TlsError) -> io.IoError {
 	var kind: io.IoErrorKind = .Other
-	if msg.Contains("closed") {
-		kind = .BrokenPipe
-	} else if msg.Contains("timed out") || msg.Contains("timeout") {
-		kind = .TimedOut
+	match err.kind {
+		.Closed => {
+			kind = .BrokenPipe
+		}
+		.Timeout => {
+			kind = .TimedOut
+		}
+		_ => {}
 	}
-	io.IoError.New(kind, msg)
+	io.IoError.New(kind, err.ToString())
+}
+
+fun MapTlsError(err: tls.TlsError) -> KafkaError {
+	let kind: KafkaErrorKind = match err.kind {
+		.InvalidConfig => .InvalidConfig
+		.Timeout => .Timeout
+		.Closed => .Closed
+		.HandshakeFailed => .Protocol
+		.CertificateInvalid => .Protocol
+		.AlertReceived => .Protocol
+		.RecordError => .Protocol
+		.Io => .Io
+	}
+	let code: KafkaErrorCode = match err.kind {
+		.Timeout => .RequestTimedOut
+		_ => .NetworkException
+	}
+	KafkaError{
+		kind: kind
+		code: code
+		message: err.ToString()
+		isProtocolError: false
+	}
 }
 
 /// Performs a TLS 1.3 client handshake over an existing TCP stream.
@@ -34,7 +61,7 @@ fun TransportTlsIoError(msg: String) -> io.IoError {
 /// may supply a custom CA bundle (for private deployments or loopback tests);
 /// an empty value uses the system roots. Returns `.Err` on any handshake or
 /// verification failure — never downgrades to plaintext.
-pub fun TlsHandshake(tcp: net.TcpStream, serverName: String, rootCaPem: String, readTimeoutMs: I64, writeTimeoutMs: I64) -> tls.TlsStream ! String {
+pub fun TlsHandshake(tcp: net.TcpStream, serverName: String, rootCaPem: String, readTimeoutMs: I64, writeTimeoutMs: I64) -> tls.TlsStream ! KafkaError {
 	var cfg = tls.TlsClientConfig.Default()
 	cfg.insecureSkipVerify = false
 	cfg.serverName = serverName
@@ -45,12 +72,15 @@ pub fun TlsHandshake(tcp: net.TcpStream, serverName: String, rootCaPem: String, 
 		cfg.writeTimeoutMs = writeTimeoutMs
 	}
 	if rootCaPem.Len() > 0 {
-		match cfg.AddRootCaPem(rootCaPem) {
+		match cfg.AddRootCaPemTyped(rootCaPem) {
 			.Ok(_) => {}
-			.Err(e) => return .Err("invalid root CA PEM: " + e)
+			.Err(e) => return .Err(KafkaError.New(.InvalidConfig, "invalid root CA PEM: " + e.ToString()))
 		}
 	}
-	tls.TlsClient.Handshake(tcp, serverName, cfg)
+	match tls.TlsClient.HandshakeTyped(tcp, serverName, cfg) {
+		.Ok(stream) => .Ok(stream)
+		.Err(e) => .Err(MapTlsError(e))
+	}
 }
 
 def Transport {
@@ -81,7 +111,7 @@ def Transport {
 			}
 			.Tls(s0) => {
 				var t = s0
-				let res = t.Read(max)
+				let res = t.ReadTyped(max)
 				*self = Transport.Tls(t)
 				match res {
 					.Ok(chunk) => {
@@ -89,7 +119,7 @@ def Transport {
 						buf.AppendSlice(chunk.AsSlice())
 						.Ok(chunk.Len())
 					}
-					.Err(msg) => .Err(TransportTlsIoError(msg))
+					.Err(err) => .Err(TransportTlsIoError(err))
 				}
 			}
 		}
@@ -129,9 +159,9 @@ def Transport {
 				var t = s0
 				let tmp = List[U8].WithCapacity(data.Len())
 				tmp.AppendSlice(data)
-				let res: Unit ! io.IoError = match t.WriteAll(tmp) {
+				let res: Unit ! io.IoError = match t.WriteAllTyped(tmp) {
 					.Ok(_) => .Ok(.())
-					.Err(msg) => .Err(TransportTlsIoError(msg))
+					.Err(err) => .Err(TransportTlsIoError(err))
 				}
 				*self = Transport.Tls(t)
 				res
@@ -151,9 +181,9 @@ def Transport {
 			}
 			.Tls(s0) => {
 				var t = s0
-				let res: Unit ! io.IoError = match t.WriteAll(data) {
+				let res: Unit ! io.IoError = match t.WriteAllTyped(data) {
 					.Ok(_) => .Ok(.())
-					.Err(msg) => .Err(TransportTlsIoError(msg))
+					.Err(err) => .Err(TransportTlsIoError(err))
 				}
 				*self = Transport.Tls(t)
 				res

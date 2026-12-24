@@ -108,7 +108,7 @@ fun TestVarintAndZigZagCodecs(t: ^testing.Test) {
 	for i < vals32.Len() {
 		match r.ReadVarint() {
 			.Ok(v) => t.Assert(v == vals32[i], "varint32 round-trip mismatch")
-			.Err(e) => t.Fail("ReadVarint failed: " + e)
+			.Err(e) => t.Fail("ReadVarint failed: " + e.ToString())
 		}
 		i += 1
 	}
@@ -116,7 +116,7 @@ fun TestVarintAndZigZagCodecs(t: ^testing.Test) {
 	for i < vals64.Len() {
 		match r.ReadVarlong() {
 			.Ok(v) => t.Equal(v, vals64[i])
-			.Err(e) => t.Fail("ReadVarlong failed: " + e)
+			.Err(e) => t.Fail("ReadVarlong failed: " + e.ToString())
 		}
 		i += 1
 	}
@@ -124,7 +124,7 @@ fun TestVarintAndZigZagCodecs(t: ^testing.Test) {
 	for i < uvals.Len() {
 		match r.ReadUvarint32() {
 			.Ok(v) => t.Assert(v == uvals[i], "uvarint32 round-trip mismatch")
-			.Err(e) => t.Fail("ReadUvarint32 failed: " + e)
+			.Err(e) => t.Fail("ReadUvarint32 failed: " + e.ToString())
 		}
 		i += 1
 	}
@@ -152,7 +152,7 @@ fun TestCompactStringsBytesAndTaggedFields(t: ^testing.Test) {
 	var r = WireReader.New(w.Bytes())
 	match r.ReadString() {
 		.Ok(s) => t.Equal(s, "topic-a")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match r.ReadNullableString() {
 		.Ok(.None) => {}
@@ -164,7 +164,7 @@ fun TestCompactStringsBytesAndTaggedFields(t: ^testing.Test) {
 	}
 	match r.ReadCompactString() {
 		.Ok(s) => t.Equal(s, "compact-hello")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match r.ReadCompactNullableString() {
 		.Ok(.None) => {}
@@ -176,7 +176,7 @@ fun TestCompactStringsBytesAndTaggedFields(t: ^testing.Test) {
 	}
 	match r.ReadBytes() {
 		.Ok(bs) => t.Assert(BytesEqual(bs, [0x01 as U8, 0x02 as U8, 0xFF as U8]), "bytes mismatch")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match r.ReadNullableBytes() {
 		.Ok(.None) => {}
@@ -184,7 +184,7 @@ fun TestCompactStringsBytesAndTaggedFields(t: ^testing.Test) {
 	}
 	match r.ReadCompactBytes() {
 		.Ok(bs) => t.Assert(BytesEqual(bs, [0xAA as U8, 0xBB as U8]), "compact bytes mismatch")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match r.ReadCompactNullableBytes() {
 		.Ok(.None) => {}
@@ -192,15 +192,15 @@ fun TestCompactStringsBytesAndTaggedFields(t: ^testing.Test) {
 	}
 	match r.ReadCompactArrayLen() {
 		.Ok(n) => t.Equal(n, -1)
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match r.ReadCompactArrayLen() {
 		.Ok(n) => t.Equal(n, 0)
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match r.ReadCompactArrayLen() {
 		.Ok(n) => t.Equal(n, 4)
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match r.ReadTaggedFields() {
 		.Ok(tags) => {
@@ -210,7 +210,7 @@ fun TestCompactStringsBytesAndTaggedFields(t: ^testing.Test) {
 			t.Assert(tags[1].tag == 7 as U32, "tag 1 mismatch")
 			t.Equal(BytesToString(tags[1].data), "ext")
 		}
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	t.Equal(r.Remaining(), 0)
 }
@@ -250,7 +250,7 @@ fun TestFramingAndHeaders(t: ^testing.Test) {
 				.None => t.Fail("expected clientId")
 			}
 		}
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 
 	var w2 = WireWriter.New()
@@ -269,7 +269,7 @@ fun TestFramingAndHeaders(t: ^testing.Test) {
 			}
 			t.Equal(dec.taggedFields.Len(), 0)
 		}
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 
 	// ResponseHeader v0 and v1
@@ -279,7 +279,7 @@ fun TestFramingAndHeaders(t: ^testing.Test) {
 	var rr0 = WireReader.New(rw0.Bytes())
 	match ResponseHeader.DecodeFrom(var rr0, 0 as I16) {
 		.Ok(dec) => t.Assert(dec.correlationId == 123 as I32, "resp hdr v0 cid mismatch")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 
 	var rw1 = WireWriter.New()
@@ -288,7 +288,7 @@ fun TestFramingAndHeaders(t: ^testing.Test) {
 	var rr1 = WireReader.New(rw1.Bytes())
 	match ResponseHeader.DecodeFrom(var rr1, 1 as I16) {
 		.Ok(dec) => t.Assert(dec.correlationId == 456 as I32, "resp hdr v1 cid mismatch")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 }
 
@@ -343,7 +343,7 @@ fun TestRecordBatchV2RoundTripAndIntegrity(t: ^testing.Test) {
 	let dec = match DecodeRecordBatch(wire) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail("DecodeRecordBatch failed: " + e)
+			t.Fail("DecodeRecordBatch failed: " + e.ToString())
 			return
 		}
 	}
@@ -441,7 +441,7 @@ fun TestRecordBatchV2RoundTripAndIntegrity(t: ^testing.Test) {
 			t.Equal(batches[0].records.Len(), 3)
 			t.Equal(batches[1].records.Len(), 1)
 		}
-		.Err(e) => t.Fail("DecodeRecordBatches failed: " + e)
+		.Err(e) => t.Fail("DecodeRecordBatches failed: " + e.ToString())
 	}
 }
 
@@ -453,7 +453,7 @@ fun TestApiVersionsWireCodecs(t: ^testing.Test) {
 	let req0 = match EncodeApiVersionsRequest(0 as I16, 1 as I32, .Some("test"), ApiVersionsRequest.Default()) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -480,14 +480,14 @@ fun TestApiVersionsWireCodecs(t: ^testing.Test) {
 				.None => t.Fail("expected Produce version")
 			}
 		}
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 
 	// v3 flexible request & ResponseHeader v0 + flexible body response
 	let req3 = match EncodeApiVersionsRequest(3 as I16, 7 as I32, .Some("lin-kafka"), ApiVersionsRequest.Default()) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -512,7 +512,7 @@ fun TestApiVersionsWireCodecs(t: ^testing.Test) {
 			t.Assert(r.apiKeys[0].apiKey == API_FETCH, "v3 apiKey")
 			t.Assert(r.throttleTimeMs == 15 as I32, "v3 throttle")
 		}
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 }
 
@@ -522,7 +522,7 @@ fun TestMetadataWireCodecsV1V4V9(t: ^testing.Test) {
 	_ = match EncodeMetadataRequest(1 as I16, 10 as I32, .Some("c"), MetadataRequest.New(.None, false)) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -555,14 +555,14 @@ fun TestMetadataWireCodecsV1V4V9(t: ^testing.Test) {
 			t.Equal(resp.topics[0].name, "events")
 			t.Equal(resp.topics[0].partitions.Len(), 1)
 		}
-		.Err(e) => t.Fail("Metadata v1 decode failed: " + e)
+		.Err(e) => t.Fail("Metadata v1 decode failed: " + e.ToString())
 	}
 
 	// Metadata v9 (flexible ResponseHeader v1 + compact arrays + tagged fields)
 	_ = match EncodeMetadataRequest(9 as I16, 11 as I32, .Some("c"), MetadataRequest.New(.Some(["orders"]), true)) {
 		.Ok(b) => b
 		.Err(e) => {
-			t.Fail(e)
+			t.Fail(e.ToString())
 			return
 		}
 	}
@@ -616,7 +616,7 @@ fun TestMetadataWireCodecsV1V4V9(t: ^testing.Test) {
 				.None => t.Fail("orders topic not found")
 			}
 		}
-		.Err(e) => t.Fail("Metadata v9 decode failed: " + e)
+		.Err(e) => t.Fail("Metadata v9 decode failed: " + e.ToString())
 	}
 }
 
@@ -636,7 +636,7 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 	}
 	match EncodeProduceRequest(5 as I16, 20 as I32, .Some("p"), pReq) {
 		.Ok(frame) => t.Assert(frame.Len() > batchBytes.Len(), "produce frame size")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 
 	var pRespW = WireWriter.New()
@@ -657,14 +657,14 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 			t.Equal(r.responses[0].partitions[0].baseOffset, 42)
 			t.Equal(r.responses[0].partitions[0].logStartOffset, 0)
 		}
-		.Err(e) => t.Fail("Produce v5 decode failed: " + e)
+		.Err(e) => t.Fail("Produce v5 decode failed: " + e.ToString())
 	}
 
 	// Fetch v11 request & response with RecordBatch v2
 	let fReq = FetchRequest.Single("demo", 0 as I32, 42, 250 as I32, 1 as I32, 65536 as I32)
 	match EncodeFetchRequest(11 as I16, 21 as I32, .Some("c"), fReq) {
 		.Ok(frame) => t.Assert(frame.Len() > 30, "fetch v11 frame")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 
 	let storedBatch = RecordBatch{
@@ -712,7 +712,7 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 				.None => t.Fail("fetched value missing")
 			}
 		}
-		.Err(e) => t.Fail("Fetch v11 decode failed: " + e)
+		.Err(e) => t.Fail("Fetch v11 decode failed: " + e.ToString())
 	}
 
 	// ListOffsets v4
@@ -730,7 +730,7 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 	}
 	match EncodeListOffsetsRequest(4 as I16, 22 as I32, .Some("c"), loReq) {
 		.Ok(frame) => t.Assert(frame.Len() > 20, "listOffsets frame")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	var loRespW = WireWriter.New()
 	ResponseHeader.New(22 as I32).EncodeTo(var loRespW, 0 as I16)
@@ -749,7 +749,7 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 			t.Equal(p.offset, 43)
 			t.Assert(p.leaderEpoch == 2 as I32, "leaderEpoch mismatch")
 		}
-		.Err(e) => t.Fail("ListOffsets v4 decode failed: " + e)
+		.Err(e) => t.Fail("ListOffsets v4 decode failed: " + e.ToString())
 	}
 
 	// CreateTopics v3 & DeleteTopics v3
@@ -760,7 +760,7 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 	}
 	match EncodeCreateTopicsRequest(3 as I16, 23 as I32, .Some("adm"), ctReq) {
 		.Ok(f) => t.Assert(f.Len() > 20, "CreateTopics frame")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	var ctRespW = WireWriter.New()
 	ResponseHeader.New(23 as I32).EncodeTo(var ctRespW, 0 as I16)
@@ -773,13 +773,13 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 		.Ok(r) => {
 			t.Assert(r.topics[0].errorCode == .TopicAlreadyExists, "expected TopicAlreadyExists")
 		}
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 
 	let dtReq = DeleteTopicsRequest{ topicNames: ["new-topic"]; timeoutMs: 5000 as I32 }
 	match EncodeDeleteTopicsRequest(3 as I16, 24 as I32, .Some("adm"), dtReq) {
 		.Ok(f) => t.Assert(f.Len() > 15, "DeleteTopics frame")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	var dtRespW = WireWriter.New()
 	ResponseHeader.New(24 as I32).EncodeTo(var dtRespW, 0 as I16)
@@ -789,13 +789,13 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 	dtRespW.WriteI16(0 as I16)
 	match DecodeDeleteTopicsResponse(3 as I16, dtRespW.Bytes()) {
 		.Ok(r) => t.Assert(r.responses[0].errorCode == .None, "DeleteTopics ok")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 
 	// FindCoordinator v2, OffsetCommit v3 & v7, OffsetFetch v3 & v5
 	match EncodeFindCoordinatorRequest(2 as I16, 25 as I32, .Some("g"), FindCoordinatorRequest{ key: "grp-1"; keyType: COORDINATOR_TYPE_GROUP }) {
 		.Ok(f) => t.Assert(f.Len() > 12, "FindCoordinator frame")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	var fcRespW = WireWriter.New()
 	ResponseHeader.New(25 as I32).EncodeTo(var fcRespW, 0 as I16)
@@ -811,7 +811,7 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 			t.Equal(r.host, "127.0.0.1")
 			t.Assert(r.port == 9092 as I32, "FindCoordinator port")
 		}
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 
 	let ocReq = OffsetCommitRequest{
@@ -832,11 +832,11 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 	}
 	match EncodeOffsetCommitRequest(3 as I16, 26 as I32, .Some("g"), ocReq) {
 		.Ok(f) => t.Assert(f.Len() > 25, "OffsetCommit v3 frame")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	match EncodeOffsetCommitRequest(7 as I16, 27 as I32, .Some("g"), ocReq) {
 		.Ok(f) => t.Assert(f.Len() > 25, "OffsetCommit v7 frame")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	var ocRespW = WireWriter.New()
 	ResponseHeader.New(26 as I32).EncodeTo(var ocRespW, 0 as I16)
@@ -848,7 +848,7 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 	ocRespW.WriteI16(0 as I16)
 	match DecodeOffsetCommitResponse(3 as I16, ocRespW.Bytes()) {
 		.Ok(r) => t.Assert(r.topics[0].partitions[0].errorCode == .None, "OffsetCommit ok")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 
 	let ofReq = OffsetFetchRequest{
@@ -857,7 +857,7 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 	}
 	match EncodeOffsetFetchRequest(5 as I16, 28 as I32, .Some("g"), ofReq) {
 		.Ok(f) => t.Assert(f.Len() > 20, "OffsetFetch v5 frame")
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 	var ofRespW = WireWriter.New()
 	ResponseHeader.New(28 as I32).EncodeTo(var ofRespW, 0 as I16)
@@ -882,7 +882,7 @@ fun TestProduceFetchListOffsetsAndGroupWireCodecs(t: ^testing.Test) {
 				.None => t.Fail("expected metadata")
 			}
 		}
-		.Err(e) => t.Fail(e)
+		.Err(e) => t.Fail(e.ToString())
 	}
 }
 
@@ -931,7 +931,7 @@ fun TestCrc32cTableStructuredErrorsAndSingleBufferBatch(t: ^testing.Test) {
 			t.Equal(dec.records[0].headers.Len(), 1)
 			t.Equal(dec.records[15].offset, 15)
 		}
-		.Err(e) => t.Fail("DecodeRecordBatch failed: " + e)
+		.Err(e) => t.Fail("DecodeRecordBatch failed: " + e.ToString())
 	}
 }
 
@@ -949,7 +949,7 @@ fun TestStructuredProtocolErrorsAndWireStringBulk(t: ^testing.Test) {
 	// Legacy protocol exports stay `! String` for source compatibility.
 	match DecodeProduceResponse(5 as I16, []) {
 		.Ok(_) => t.Fail("expected truncated Produce response to fail")
-		.Err(e) => t.Assert(e.Contains("kafka wire"), "unexpected legacy error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("kafka wire"), "unexpected legacy error: " + e.ToString())
 	}
 
 	// Structured variants preserve KafkaErrorCode (CorruptMessage) instead of losing it.
@@ -1012,6 +1012,34 @@ fun TestKafkaErrorCodeOptionFlattening(t: ^testing.Test) {
 }
 
 @Test
+fun TestKafkaErrorKindStructured(t: ^testing.Test) {
+	let e1 = KafkaError.New(.InvalidConfig, "bad ca")
+	t.Assert(e1.kind == .InvalidConfig, "kind InvalidConfig")
+	t.Equal(e1.kind.ToString(), "invalid_config")
+	t.Equal(e1.ToString(), "invalid_config: bad ca")
+	t.Assert(e1 == KafkaError.New(.InvalidConfig, "bad ca"), "KafkaError Eq true")
+	t.Assert(!(e1 == KafkaError.New(.Timeout, "bad ca")), "KafkaError Eq false")
+
+	let lim = KafkaError.Limit("too large")
+	t.Assert(lim.kind == .LimitExceeded, "kind LimitExceeded")
+	t.Equal(lim.code, .CorruptMessage)
+	t.Equal(lim.kind.ToString(), "limit_exceeded")
+
+	let ioErr = KafkaError.Transport("broken pipe")
+	t.Assert(ioErr.kind == .Io, "kind Io")
+	t.Equal(ioErr.code, .NetworkException)
+
+	let codecErr = KafkaError.Codec("bad magic")
+	t.Assert(codecErr.kind == .Protocol, "kind Protocol")
+	t.Equal(codecErr.code, .CorruptMessage)
+
+	t.Assert(KafkaErrorKind.Closed.ToString() == "closed", "Closed ToString")
+	t.Assert(KafkaErrorKind.Internal.ToString() == "internal", "Internal ToString")
+	t.Assert(KafkaErrorKind.InvalidInput.ToString() == "invalid_input", "InvalidInput ToString")
+	t.Assert(KafkaErrorKind.Timeout.ToString() == "timeout", "Timeout ToString")
+}
+
+@Test
 fun TestFrameSizeLimitsAndBoundaries(t: ^testing.Test) {
 	// Boundary with explicit small limit.
 	let payload = [1 as U8, 2 as U8, 3 as U8, 4 as U8]
@@ -1055,7 +1083,7 @@ fun TestFrameSizeLimitsAndBoundaries(t: ^testing.Test) {
 		_ => t.Fail("negative frame length must fail")
 	}
 	match UnframeKafkaPacket(negW.Bytes(), 0) {
-		.Err(e) => t.Assert(e.Contains("negative frame size"), "legacy negative frame error mismatch: " + e)
+		.Err(e) => t.Assert(e.message.Contains("negative frame size"), "legacy negative frame error mismatch: " + e.ToString())
 		_ => t.Fail("legacy negative frame length must fail")
 	}
 
@@ -1070,7 +1098,7 @@ fun TestFrameSizeLimitsAndBoundaries(t: ^testing.Test) {
 		_ => t.Fail("default oversized frame header must fail before payload arrives")
 	}
 	match UnframeKafkaPacket(overW.Bytes(), 0) {
-		.Err(e) => t.Assert(e.Contains("exceeds max"), "legacy default oversize error mismatch: " + e)
+		.Err(e) => t.Assert(e.message.Contains("exceeds max"), "legacy default oversize error mismatch: " + e.ToString())
 		_ => t.Fail("legacy default oversized frame must fail")
 	}
 
@@ -1097,11 +1125,11 @@ fun TestFrameSizeLimitsAndBoundaries(t: ^testing.Test) {
 	// Message-size validator boundary.
 	match ValidateKafkaMessageSize([1 as U8, 2 as U8, 3 as U8], 3) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("exact message limit rejected: " + e)
+		.Err(e) => t.Fail("exact message limit rejected: " + e.ToString())
 	}
 	match ValidateKafkaMessageSize([1 as U8, 2 as U8, 3 as U8], 2) {
 		.Ok(_) => t.Fail("oversized message must fail")
-		.Err(e) => t.Assert(e.Contains("exceeds max 2"), "unexpected message-size error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("exceeds max 2"), "unexpected message-size error: " + e.ToString())
 	}
 
 	// Oversized RecordBatch batchLength rejected before truncation/allocation checks.
@@ -1195,7 +1223,7 @@ fun TestStructuredProtocolVariantsAndLegacyCompatibility(t: ^testing.Test) {
 	// Legacy exports remain ! String for source compatibility.
 	match DecodeFetchResponse(5 as I16, []) {
 		.Ok(_) => t.Fail("legacy Fetch decode must fail")
-		.Err(e) => t.Assert(e.Contains("kafka wire"), "legacy Fetch error mismatch: " + e)
+		.Err(e) => t.Assert(e.message.Contains("kafka wire"), "legacy Fetch error mismatch: " + e.ToString())
 	}
 
 	// RecordBatch decode structured wrappers preserve CorruptMessage.
@@ -1218,11 +1246,11 @@ fun TestConfiguredMaxFrameBytesFlowAndDecoderBoundaries(t: ^testing.Test) {
 	let overDefault = DEFAULT_MAX_FRAME_BYTES + 1
 	match ValidateKafkaFrameLength(overDefault, overDefault) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("limit > default rejected: " + e)
+		.Err(e) => t.Fail("limit > default rejected: " + e.ToString())
 	}
 	match ValidateKafkaFrameLength(overDefault, DEFAULT_MAX_FRAME_BYTES) {
 		.Ok(_) => t.Fail("length > default must be rejected under default limit")
-		.Err(e) => t.Assert(e.Contains("exceeds max " + DEFAULT_MAX_FRAME_BYTES.ToString()), "unexpected default limit error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("exceeds max " + DEFAULT_MAX_FRAME_BYTES.ToString()), "unexpected default limit error: " + e.ToString())
 	}
 
 	// A frame header claiming DEFAULT+1 bytes is incomplete (needs more bytes), not invalid,
@@ -1244,7 +1272,7 @@ fun TestConfiguredMaxFrameBytesFlowAndDecoderBoundaries(t: ^testing.Test) {
 	fwErr.WriteRawBytes([1 as U8, 2 as U8, 3 as U8, 4 as U8, 5 as U8])
 	match FinishKafkaFrameWithLimit(var fwErr, 4) {
 		.Ok(_) => t.Fail("FinishKafkaFrameWithLimit must reject payload > limit")
-		.Err(e) => t.Assert(e.Contains("exceeds max 4"), "unexpected finish limit error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("exceeds max 4"), "unexpected finish limit error: " + e.ToString())
 	}
 	var fwOk = WireWriter.NewFramed()
 	fwOk.WriteRawBytes([1 as U8, 2 as U8, 3 as U8, 4 as U8, 5 as U8])
@@ -1254,10 +1282,10 @@ fun TestConfiguredMaxFrameBytesFlowAndDecoderBoundaries(t: ^testing.Test) {
 			var hr = WireReader.FromRange(frame, 0, 4)
 			match hr.ReadI32() {
 				.Ok(v) => t.Assert(v == 5 as I32, "framed prefix must equal payload length")
-				.Err(e) => t.Fail(e)
+				.Err(e) => t.Fail(e.ToString())
 			}
 		}
-		.Err(e) => t.Fail("exact-limit FinishKafkaFrameWithLimit failed: " + e)
+		.Err(e) => t.Fail("exact-limit FinishKafkaFrameWithLimit failed: " + e.ToString())
 	}
 
 	// Encoder max-aware variant uses the explicit payload limit at exact boundary.
@@ -1329,19 +1357,19 @@ fun TestConfiguredMaxFrameBytesFlowAndDecoderBoundaries(t: ^testing.Test) {
 	let rbLen = rbBytes.Len()
 	match DecodeRecordBatchesWithMaxFrameBytes(rbBytes, rbLen) {
 		.Ok(bs) => t.Equal(bs.Len(), 1)
-		.Err(e) => t.Fail("exact-limit RecordBatches decode failed: " + e)
+		.Err(e) => t.Fail("exact-limit RecordBatches decode failed: " + e.ToString())
 	}
 	match DecodeRecordBatchesWithMaxFrameBytes(rbBytes, rbLen - 1) {
 		.Ok(_) => t.Fail("over-limit RecordBatches decode must fail")
-		.Err(e) => t.Assert(e.Contains("exceeds max " + (rbLen - 1).ToString()), "unexpected RecordBatches limit error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("exceeds max " + (rbLen - 1).ToString()), "unexpected RecordBatches limit error: " + e.ToString())
 	}
 	match DecodeRecordBatchAtWithMaxFrameBytes(rbBytes, 0, rbLen) {
 		.Ok(pair) => t.Equal(pair.1, rbLen)
-		.Err(e) => t.Fail("exact-limit RecordBatchAt decode failed: " + e)
+		.Err(e) => t.Fail("exact-limit RecordBatchAt decode failed: " + e.ToString())
 	}
 	match DecodeRecordBatchAtWithMaxFrameBytes(rbBytes, 0, rbLen - 1) {
 		.Ok(_) => t.Fail("over-limit RecordBatchAt decode must fail")
-		.Err(e) => t.Assert(e.Contains("exceeds max " + (rbLen - 1).ToString()), "unexpected RecordBatchAt limit error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("exceeds max " + (rbLen - 1).ToString()), "unexpected RecordBatchAt limit error: " + e.ToString())
 	}
 }
 
@@ -1351,15 +1379,15 @@ fun TestFramedPacketPrefixValidation(t: ^testing.Test) {
 	let framed = FrameKafkaPacket(payload)
 	match ValidateKafkaFramedPacket(framed, 4) {
 		.Ok(_) => {}
-		.Err(e) => t.Fail("valid framed packet rejected: " + e)
+		.Err(e) => t.Fail("valid framed packet rejected: " + e.ToString())
 	}
 	match ValidateKafkaFramedPacket(framed, 3) {
 		.Ok(_) => t.Fail("over-limit framed packet must fail")
-		.Err(e) => t.Assert(e.Contains("exceeds max 3"), "unexpected limit error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("exceeds max 3"), "unexpected limit error: " + e.ToString())
 	}
 	match ValidateKafkaFramedPacket([1 as U8, 2 as U8, 3 as U8], 64) {
 		.Ok(_) => t.Fail("short frame must fail")
-		.Err(e) => t.Assert(e.Contains("too short for length prefix"), "unexpected short-frame error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("too short for length prefix"), "unexpected short-frame error: " + e.ToString())
 	}
 
 	// Embedded prefix larger or smaller than actual payload must be rejected.
@@ -1368,14 +1396,14 @@ fun TestFramedPacketPrefixValidation(t: ^testing.Test) {
 	bigPrefix.WriteRawBytes(payload)
 	match ValidateKafkaFramedPacket(bigPrefix.Bytes(), 64) {
 		.Ok(_) => t.Fail("prefix > actual payload must fail")
-		.Err(e) => t.Assert(e.Contains("does not match actual payload size"), "unexpected mismatch error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("does not match actual payload size"), "unexpected mismatch error: " + e.ToString())
 	}
 	var smallPrefix = WireWriter.New()
 	smallPrefix.WriteI32(3 as I32)
 	smallPrefix.WriteRawBytes(payload)
 	match ValidateKafkaFramedPacket(smallPrefix.Bytes(), 64) {
 		.Ok(_) => t.Fail("prefix < actual payload must fail")
-		.Err(e) => t.Assert(e.Contains("does not match actual payload size"), "unexpected mismatch error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("does not match actual payload size"), "unexpected mismatch error: " + e.ToString())
 	}
 
 	// Negative embedded prefix fails even though the buffer itself is 4 bytes.
@@ -1383,7 +1411,7 @@ fun TestFramedPacketPrefixValidation(t: ^testing.Test) {
 	negPrefix.WriteI32(-1 as I32)
 	match ValidateKafkaFramedPacket(negPrefix.Bytes(), 64) {
 		.Ok(_) => t.Fail("negative prefix must fail")
-		.Err(e) => t.Assert(e.Contains("negative frame size"), "unexpected negative-prefix error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("negative frame size"), "unexpected negative-prefix error: " + e.ToString())
 	}
 
 	// Prefix limit is checked before mismatch reporting.
@@ -1392,7 +1420,7 @@ fun TestFramedPacketPrefixValidation(t: ^testing.Test) {
 	overPrefix.WriteRawBytes([1 as U8, 2 as U8, 3 as U8, 4 as U8, 5 as U8])
 	match ValidateKafkaFramedPacket(overPrefix.Bytes(), 4) {
 		.Ok(_) => t.Fail("prefix exceeding max must fail")
-		.Err(e) => t.Assert(e.Contains("exceeds max 4"), "unexpected prefix limit error: " + e)
+		.Err(e) => t.Assert(e.message.Contains("exceeds max 4"), "unexpected prefix limit error: " + e.ToString())
 	}
 }
 
@@ -1560,7 +1588,7 @@ fun TestCrc32cDifferentialHwVsTableFallback(t: ^testing.Test) {
 	t.Equal(batchCpuCrc, batchBitCrc)
 	match DecodeRecordBatch(encoded) {
 		.Ok(dec) => t.Equal(dec.crc, batchBitCrc)
-		.Err(e) => t.Fail("DecodeRecordBatch failed: " + e)
+		.Err(e) => t.Fail("DecodeRecordBatch failed: " + e.ToString())
 	}
 }
 
@@ -1615,7 +1643,7 @@ fun TestLargeRecordBatchRoundTripAndCrcRegression(t: ^testing.Test) {
 				j += 1
 			}
 		}
-		.Err(e) => t.Fail("large DecodeRecordBatch failed: " + e)
+		.Err(e) => t.Fail("large DecodeRecordBatch failed: " + e.ToString())
 	}
 	// Trailing partial batch truncation still decodes cleanly with maxFrameBytes propagation.
 	var trailing = WireWriter.NewWithCapacity(encoded.Len() + 20)
@@ -1623,7 +1651,7 @@ fun TestLargeRecordBatchRoundTripAndCrcRegression(t: ^testing.Test) {
 	trailing.WriteRawBytes([1 as U8, 2 as U8, 3 as U8])
 	match DecodeRecordBatches(trailing.Bytes()) {
 		.Ok(bs) => t.Equal(bs.Len(), 1)
-		.Err(e) => t.Fail("trailing partial batch should be ignored: " + e)
+		.Err(e) => t.Fail("trailing partial batch should be ignored: " + e.ToString())
 	}
 }
 

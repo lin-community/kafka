@@ -73,7 +73,12 @@ fun DialTlsTransport(tcp: net.TcpStream, config: KafkaConfig) -> Transport ! Kaf
 		.Err(e) => {
 			var closed = tcp
 			closed.Close()
-			.Err(KafkaError.Transport("kafka: tls handshake failed: " + e))
+			.Err(KafkaError{
+				kind: e.kind
+				code: e.code
+				message: "kafka: tls handshake failed: " + e.message
+				isProtocolError: false
+			})
 		}
 	}
 }
@@ -234,7 +239,12 @@ def KafkaClient {
 		}
 		match ValidateKafkaFramedPacket(frame, self.config.EffectiveMaxFrameBytes()) {
 			.Ok(_) => {}
-			.Err(e) => return .Err(KafkaError.Codec("outgoing " + e))
+			.Err(e) => return .Err(KafkaError{
+				kind: e.kind
+				code: e.code
+				message: "outgoing " + e.message
+				isProtocolError: false
+			})
 		}
 		.Ok(.())
 	}
@@ -290,10 +300,7 @@ def KafkaClient {
 			return .Err(KafkaError.Codec("kafka: response frame too short for correlation_id"))
 		}
 		var r = WireReader.FromRange(payload, 0, 4)
-		let gotCid = match r.ReadI32() {
-			.Ok(v) => v
-			.Err(e) => return .Err(KafkaError.Codec(e))
-		}
+		let gotCid = try r.ReadI32()
 		if gotCid != expectedCorrelationId {
 			return .Err(KafkaError.Codec("kafka: correlation_id mismatch (expected " + (expectedCorrelationId as I64).ToString() + ", got " + (gotCid as I64).ToString() + ")"))
 		}
@@ -326,10 +333,7 @@ def KafkaClient {
 				return .Err(KafkaError.Codec("kafka: pipelined response frame too short for correlation_id"))
 			}
 			var r = WireReader.FromRange(payload, 0, 4)
-			let gotCid = match r.ReadI32() {
-				.Ok(v) => v
-				.Err(e) => return .Err(KafkaError.Codec(e))
-			}
+			let gotCid = try r.ReadI32()
 			if gotCid != expectedCorrelationIds[i] {
 				return .Err(KafkaError.Codec("kafka: pipelined correlation_id mismatch (expected " + (expectedCorrelationIds[i] as I64).ToString() + ", got " + (gotCid as I64).ToString() + ")"))
 			}

@@ -440,36 +440,36 @@ def RecordBatch {
 	}
 }
 
-fun DecodeRecordBatchAtInternal(buf: List[U8], start: I64, maxFrameBytes: I64) -> struct(RecordBatch, I64) ! String {
+fun DecodeRecordBatchAtInternal(buf: List[U8], start: I64, maxFrameBytes: I64) -> struct(RecordBatch, I64) ! KafkaError {
 	let limit = if maxFrameBytes <= 0 { DEFAULT_MAX_FRAME_BYTES } else { maxFrameBytes }
 	if start < 0 || start > buf.Len() {
-		return .Err("kafka record batch: invalid start offset " + start.ToString() + " for buffer length " + buf.Len().ToString())
+		return .Err(KafkaError.Codec("kafka record batch: invalid start offset " + start.ToString() + " for buffer length " + buf.Len().ToString()))
 	}
 	if buf.Len() - start > limit {
-		return .Err("kafka record batch: buffer size " + (buf.Len() - start).ToString() + " exceeds max " + limit.ToString() + " bytes")
+		return .Err(KafkaError.Limit("kafka record batch: buffer size " + (buf.Len() - start).ToString() + " exceeds max " + limit.ToString() + " bytes"))
 	}
 	if buf.Len() - start < RECORD_BATCH_HEADER_SIZE {
-		return .Err("kafka record batch: buffer too short for RecordBatch v2 header")
+		return .Err(KafkaError.Codec("kafka record batch: buffer too short for RecordBatch v2 header"))
 	}
 	var r = WireReader.FromRange(buf, start, buf.Len())
 	let baseOffset = try r.ReadI64()
 	let batchLength = try r.ReadI32() as I64
 	if batchLength < 49 {
-		return .Err("kafka record batch: invalid batchLength " + batchLength.ToString())
+		return .Err(KafkaError.Codec("kafka record batch: invalid batchLength " + batchLength.ToString()))
 	}
 	if batchLength > limit {
-		return .Err("kafka record batch: batchLength " + batchLength.ToString() + " exceeds max " + limit.ToString() + " bytes")
+		return .Err(KafkaError.Limit("kafka record batch: batchLength " + batchLength.ToString() + " exceeds max " + limit.ToString() + " bytes"))
 	}
 	let totalBatchSize = 12 + batchLength
 	if buf.Len() - start < totalBatchSize {
-		return .Err("kafka record batch: truncated batch (need " + totalBatchSize.ToString() + " bytes, have " + (buf.Len() - start).ToString() + ")")
+		return .Err(KafkaError.Codec("kafka record batch: truncated batch (need " + totalBatchSize.ToString() + " bytes, have " + (buf.Len() - start).ToString() + ")"))
 	}
 	let batchEnd = start + totalBatchSize
 
 	let partitionLeaderEpoch = try r.ReadI32()
 	let magic = try r.ReadI8()
 	if magic != RECORD_BATCH_MAGIC_V2 {
-		return .Err("kafka record batch: unsupported magic byte " + (magic as I64).ToString() + " (expected 2)")
+		return .Err(KafkaError.Codec("kafka record batch: unsupported magic byte " + (magic as I64).ToString() + " (expected 2)"))
 	}
 	let crc = try r.ReadU32()
 
@@ -477,7 +477,7 @@ fun DecodeRecordBatchAtInternal(buf: List[U8], start: I64, maxFrameBytes: I64) -
 	let crcStart = r.pos
 	let expectedCrc = Crc32cRange(buf, crcStart, batchEnd)
 	if crc != expectedCrc {
-		return .Err("kafka record batch: CRC32C mismatch (got " + (crc as I64).ToString() + ", expected " + (expectedCrc as I64).ToString() + ")")
+		return .Err(KafkaError.Codec("kafka record batch: CRC32C mismatch (got " + (crc as I64).ToString() + ", expected " + (expectedCrc as I64).ToString() + ")"))
 	}
 
 	// Restrict reader to this batch's exact boundary.
@@ -485,7 +485,7 @@ fun DecodeRecordBatchAtInternal(buf: List[U8], start: I64, maxFrameBytes: I64) -
 	let attributes = try br.ReadI16()
 	let compression = (attributes as I64 & 7) as I16
 	if compression != COMPRESSION_NONE {
-		return .Err("kafka record batch: unsupported compression codec " + (compression as I64).ToString() + " (only uncompressed batches are decoded)")
+		return .Err(KafkaError.Codec("kafka record batch: unsupported compression codec " + (compression as I64).ToString() + " (only uncompressed batches are decoded)"))
 	}
 
 	let lastOffsetDelta = try br.ReadI32()
@@ -496,7 +496,7 @@ fun DecodeRecordBatchAtInternal(buf: List[U8], start: I64, maxFrameBytes: I64) -
 	let baseSequence = try br.ReadI32()
 	let recordsCount = try br.ReadI32() as I64
 	if recordsCount < 0 {
-		return .Err("kafka record batch: negative recordsCount " + recordsCount.ToString())
+		return .Err(KafkaError.Codec("kafka record batch: negative recordsCount " + recordsCount.ToString()))
 	}
 
 	// Capacity hint is bounded by the minimum encoded record size (7 bytes) to
@@ -507,7 +507,7 @@ fun DecodeRecordBatchAtInternal(buf: List[U8], start: I64, maxFrameBytes: I64) -
 	for i < recordsCount {
 		let recLen = try br.ReadVarint() as I64
 		if recLen < 0 || recLen > br.Remaining() {
-			return .Err("kafka record batch: invalid record length " + recLen.ToString())
+			return .Err(KafkaError.Codec("kafka record batch: invalid record length " + recLen.ToString()))
 		}
 		let recEnd = br.pos + recLen
 		let savedEnd = br.end
@@ -533,7 +533,7 @@ fun DecodeRecordBatchAtInternal(buf: List[U8], start: I64, maxFrameBytes: I64) -
 
 		let hdrCount = try br.ReadVarint() as I64
 		if hdrCount < 0 {
-			return .Err("kafka record batch: negative headersCount " + hdrCount.ToString())
+			return .Err(KafkaError.Codec("kafka record batch: negative headersCount " + hdrCount.ToString()))
 		}
 		let hdrs: List[RecordHeader] = if hdrCount == 0 {
 			let empty: List[RecordHeader] = []
@@ -544,7 +544,9 @@ fun DecodeRecordBatchAtInternal(buf: List[U8], start: I64, maxFrameBytes: I64) -
 			var hi: I64 = 0
 			for hi < hdrCount {
 				let hkLen = try br.ReadVarint() as I64
-				if hkLen < 0 { return .Err("kafka record batch: negative header key length") }
+				if hkLen < 0 {
+					return .Err(KafkaError.Codec("kafka record batch: negative header key length"))
+				}
 				let hk = try br.ReadRawString(hkLen)
 				let hvLen = try br.ReadVarint() as I64
 				var hvOpt: ?List[U8] = .None
