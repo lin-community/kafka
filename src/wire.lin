@@ -79,33 +79,36 @@ pub fun SliceBytes(buf: List[U8], start: I64, end: I64) -> List[U8] {
 
 /// Returns the encoded byte length of an unsigned 32-bit base-128 varint.
 pub fun Uvarint32Len(value: U32) -> I64 {
-	var v = value
-	var n: I64 = 1
-	for v & 0xFFFFFF80 as U32 != 0 as U32 {
-		v = v >> 7
-		n += 1
-	}
-	n
+	if value < 0x80 as U32 { return 1 }
+	if value < 0x4000 as U32 { return 2 }
+	if value < 0x200000 as U32 { return 3 }
+	if value < 0x10000000 as U32 { return 4 }
+	5
 }
 
 /// Returns the encoded byte length of an unsigned 64-bit base-128 varint.
 pub fun Uvarint64Len(value: U64) -> I64 {
-	var v = value
-	var n: I64 = 1
-	for v >= 0x80 as U64 {
-		v = v >> 7
-		n += 1
-	}
-	n
+	if value < 0x80 as U64 { return 1 }
+	if value < 0x4000 as U64 { return 2 }
+	if value < 0x200000 as U64 { return 3 }
+	if value < 0x10000000 as U64 { return 4 }
+	if value < 0x800000000 as U64 { return 5 }
+	if value < 0x40000000000 as U64 { return 6 }
+	if value < 0x2000000000000 as U64 { return 7 }
+	if value < 0x100000000000000 as U64 { return 8 }
+	if value < 0x8000000000000000 as U64 { return 9 }
+	10
 }
 
 /// Returns the encoded byte length of a ZigZag-encoded signed 32-bit varint.
 pub fun VarintLen(value: I32) -> I64 {
+	if value >= -64 as I32 && value < 64 as I32 { return 1 }
 	Uvarint32Len(ZigZagEncode32(value))
 }
 
 /// Returns the encoded byte length of a ZigZag-encoded signed 64-bit varint.
 pub fun VarlongLen(value: I64) -> I64 {
+	if value >= -64 && value < 64 { return 1 }
 	Uvarint64Len(ZigZagEncode64(value))
 }
 
@@ -331,12 +334,22 @@ def WireWriter {
 	/// Appends a signed ZigZag-encoded 32-bit varint (`VARINT`).
 
 	pub fun WriteVarint(var self, value: I32) {
+		if value >= -64 as I32 && value < 64 as I32 {
+			let u = if value >= 0 as I32 { value as U32 << 1 } else { -(value + 1 as I32) as U32 << 1 | 1 as U32 }
+			self.buf.Push(u as U8)
+			return
+		}
 		self.WriteUvarint32(ZigZagEncode32(value))
 	}
 
 	/// Appends a signed ZigZag-encoded 64-bit varint (`VARLONG`).
 
 	pub fun WriteVarlong(var self, value: I64) {
+		if value >= -64 && value < 64 {
+			let u = if value >= 0 { value as U64 << 1 } else { -(value + 1) as U64 << 1 | 1 as U64 }
+			self.buf.Push(u as U8)
+			return
+		}
 		self.WriteUvarint64(ZigZagEncode64(value))
 	}
 

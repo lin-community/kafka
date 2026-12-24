@@ -242,76 +242,136 @@ def RecordBatch {
 			let tsDelta = rec.timestamp - self.baseTimestamp
 			let offDelta = if hasExplicitOffsets && rec.offset >= self.baseOffset { (rec.offset - self.baseOffset) as I32 } else { i as I32 }
 
-			// Compute exact record body size in O(1) so we write directly into `w` with zero temp buffer copies.
-			var bodyLen: I64 = 1 + VarlongLen(tsDelta) + VarintLen(offDelta)
-			match rec.key {
-				.Some(k) => {
-					bodyLen += VarintLen(k.Len() as I32) + k.Len()
-				}
-				.None => {
-					bodyLen += VarintLen(-1 as I32)
-				}
+			let keyLen = match rec.key {
+				.Some(k) => k.Len()
+				.None => -1
 			}
-			match rec.value {
-				.Some(v) => {
-					bodyLen += VarintLen(v.Len() as I32) + v.Len()
-				}
-				.None => {
-					bodyLen += VarintLen(-1 as I32)
-				}
+			let valLen = match rec.value {
+				.Some(v) => v.Len()
+				.None => -1
 			}
 			let hdrCount = rec.headers.Len()
-			bodyLen += VarintLen(hdrCount as I32)
-			var hi: I64 = 0
-			for hi < hdrCount {
-				let hdr = rec.headers[hi]
-				bodyLen += VarintLen(hdr.key.Len() as I32) + hdr.key.Len()
-				match hdr.value {
-					.Some(hv) => {
-						bodyLen += VarintLen(hv.Len() as I32) + hv.Len()
+
+			// Compute exact record body size inline with 1-byte varint fast paths.
+			var bodyLen: I64 = 1
+			bodyLen += if tsDelta >= -64 && tsDelta < 64 { 1 } else { VarlongLen(tsDelta) }
+			bodyLen += if offDelta >= -64 as I32 && offDelta < 64 as I32 { 1 } else { VarintLen(offDelta) }
+			bodyLen += if keyLen < 0 {
+				1
+			} else if keyLen < 64 {
+				1 + keyLen
+			} else {
+				VarintLen(keyLen as I32) + keyLen
+			}
+			bodyLen += if valLen < 0 {
+				1
+			} else if valLen < 64 {
+				1 + valLen
+			} else {
+				VarintLen(valLen as I32) + valLen
+			}
+			bodyLen += if hdrCount < 64 { 1 } else { VarintLen(hdrCount as I32) }
+			if hdrCount > 0 {
+				var hi: I64 = 0
+				for hi < hdrCount {
+					let hdr = rec.headers[hi]
+					let hkLen = hdr.key.Len()
+					bodyLen += if hkLen < 64 { 1 + hkLen } else { VarintLen(hkLen as I32) + hkLen }
+					match hdr.value {
+						.Some(hv) => {
+							let hvLen = hv.Len()
+							bodyLen += if hvLen < 64 { 1 + hvLen } else { VarintLen(hvLen as I32) + hvLen }
+						}
+						.None => {
+							bodyLen += 1
+						}
 					}
-					.None => {
-						bodyLen += VarintLen(-1 as I32)
-					}
+					hi += 1
 				}
-				hi += 1
 			}
 
-			w.WriteVarint(bodyLen as I32)
-			w.WriteI8(rec.attributes)
-			w.WriteVarlong(tsDelta)
-			w.WriteVarint(offDelta)
+			// Inline varint writes directly into `w.buf`.
+			if bodyLen < 64 {
+				w.buf.Push((bodyLen as U32 << 1) as U8)
+			} else {
+				w.WriteVarint(bodyLen as I32)
+			}
+			w.buf.Push(rec.attributes as U8)
+			if tsDelta >= 0 && tsDelta < 64 {
+				w.buf.Push((tsDelta as U64 << 1) as U8)
+			} else {
+				w.WriteVarlong(tsDelta)
+			}
+			if offDelta >= 0 as I32 && offDelta < 64 as I32 {
+				w.buf.Push((offDelta as U32 << 1) as U8)
+			} else {
+				w.WriteVarint(offDelta)
+			}
 
 			match rec.key {
 				.Some(k) => {
-					w.WriteVarint(k.Len() as I32)
-					w.WriteRawBytes(k)
+					if keyLen < 64 {
+						w.buf.Push((keyLen as U32 << 1) as U8)
+					} else {
+						w.WriteVarint(keyLen as I32)
+					}
+					if keyLen > 0 {
+						w.buf.AppendSlice(k.AsSlice())
+					}
 				}
-				.None => w.WriteVarint(-1 as I32)
+				.None => w.buf.Push(1 as U8)
 			}
 
 			match rec.value {
 				.Some(v) => {
-					w.WriteVarint(v.Len() as I32)
-					w.WriteRawBytes(v)
+					if valLen < 64 {
+						w.buf.Push((valLen as U32 << 1) as U8)
+					} else {
+						w.WriteVarint(valLen as I32)
+					}
+					if valLen > 0 {
+						w.buf.AppendSlice(v.AsSlice())
+					}
 				}
-				.None => w.WriteVarint(-1 as I32)
+				.None => w.buf.Push(1 as U8)
 			}
 
-			w.WriteVarint(hdrCount as I32)
-			hi = 0
-			for hi < hdrCount {
-				let hdr = rec.headers[hi]
-				w.WriteVarint(hdr.key.Len() as I32)
-				w.WriteRawString(hdr.key)
-				match hdr.value {
-					.Some(hv) => {
-						w.WriteVarint(hv.Len() as I32)
-						w.WriteRawBytes(hv)
-					}
-					.None => w.WriteVarint(-1 as I32)
+			if hdrCount == 0 {
+				w.buf.Push(0 as U8)
+			} else {
+				if hdrCount < 64 {
+					w.buf.Push((hdrCount as U32 << 1) as U8)
+				} else {
+					w.WriteVarint(hdrCount as I32)
 				}
-				hi += 1
+				var hi: I64 = 0
+				for hi < hdrCount {
+					let hdr = rec.headers[hi]
+					let hkLen = hdr.key.Len()
+					if hkLen < 64 {
+						w.buf.Push((hkLen as U32 << 1) as U8)
+					} else {
+						w.WriteVarint(hkLen as I32)
+					}
+					if hkLen > 0 {
+						w.buf.AppendSlice(hdr.key.Bytes())
+					}
+					match hdr.value {
+						.Some(hv) => {
+							let hvLen = hv.Len()
+							if hvLen < 64 {
+								w.buf.Push((hvLen as U32 << 1) as U8)
+							} else {
+								w.WriteVarint(hvLen as I32)
+							}
+							if hvLen > 0 {
+								w.buf.AppendSlice(hv.AsSlice())
+							}
+						}
+						.None => w.buf.Push(1 as U8)
+					}
+					hi += 1
+				}
 			}
 			i += 1
 		}
@@ -327,15 +387,15 @@ def RecordBatch {
 	/// Encodes this `RecordBatch` into canonical Kafka RecordBatch v2 wire bytes,
 	/// automatically computing `batchLength` and the CRC32C checksum.
 	pub fun Encode(self) -> List[U8] {
-		var estimate: I64 = RECORD_BATCH_HEADER_SIZE
 		let recCount = self.records.Len()
+		var estimate: I64 = RECORD_BATCH_HEADER_SIZE + recCount * 8
 		var i: I64 = 0
 		for i < recCount {
 			let rec = self.records[i]
-			estimate += 8
 			match rec.key {
 				.Some(k) => {
-					estimate += 5 + k.Len()
+					let kl = k.Len()
+					estimate += if kl < 64 { 1 + kl } else { 5 + kl }
 				}
 				.None => {
 					estimate += 1
@@ -343,26 +403,34 @@ def RecordBatch {
 			}
 			match rec.value {
 				.Some(v) => {
-					estimate += 5 + v.Len()
+					let vl = v.Len()
+					estimate += if vl < 64 { 1 + vl } else { 5 + vl }
 				}
 				.None => {
 					estimate += 1
 				}
 			}
-			estimate += 1 + rec.headers.Len() * 6
-			var hi: I64 = 0
-			for hi < rec.headers.Len() {
-				let hdr = rec.headers[hi]
-				estimate += hdr.key.Len()
-				match hdr.value {
-					.Some(hv) => {
-						estimate += 5 + hv.Len()
+			let hdrCount = rec.headers.Len()
+			if hdrCount == 0 {
+				estimate += 1
+			} else {
+				estimate += if hdrCount < 64 { 1 } else { 5 }
+				var hi: I64 = 0
+				for hi < hdrCount {
+					let hdr = rec.headers[hi]
+					let hkl = hdr.key.Len()
+					estimate += if hkl < 64 { 1 + hkl } else { 5 + hkl }
+					match hdr.value {
+						.Some(hv) => {
+							let hvl = hv.Len()
+							estimate += if hvl < 64 { 1 + hvl } else { 5 + hvl }
+						}
+						.None => {
+							estimate += 1
+						}
 					}
-					.None => {
-						estimate += 1
-					}
+					hi += 1
 				}
-				hi += 1
 			}
 			i += 1
 		}
@@ -442,45 +510,52 @@ fun DecodeRecordBatchAtInternal(buf: List[U8], start: I64, maxFrameBytes: I64) -
 			return .Err("kafka record batch: invalid record length " + recLen.ToString())
 		}
 		let recEnd = br.pos + recLen
-		var rr = WireReader.FromRange(buf, br.pos, recEnd)
+		let savedEnd = br.end
+		br.end = recEnd
 
-		let recAttrs = try rr.ReadI8()
-		let tsDelta = try rr.ReadVarlong()
-		let offDelta = try rr.ReadVarint() as I64
+		let recAttrs = try br.ReadI8()
+		let tsDelta = try br.ReadVarlong()
+		let offDelta = try br.ReadVarint() as I64
 
-		let keyLen = try rr.ReadVarint() as I64
+		let keyLen = try br.ReadVarint() as I64
 		var keyOpt: ?List[U8] = .None
 		if keyLen >= 0 {
-			let k = try rr.ReadRawBytes(keyLen)
+			let k = try br.ReadRawBytes(keyLen)
 			keyOpt = .Some(k)
 		}
 
-		let valLen = try rr.ReadVarint() as I64
+		let valLen = try br.ReadVarint() as I64
 		var valOpt: ?List[U8] = .None
 		if valLen >= 0 {
-			let v = try rr.ReadRawBytes(valLen)
+			let v = try br.ReadRawBytes(valLen)
 			valOpt = .Some(v)
 		}
 
-		let hdrCount = try rr.ReadVarint() as I64
+		let hdrCount = try br.ReadVarint() as I64
 		if hdrCount < 0 {
 			return .Err("kafka record batch: negative headersCount " + hdrCount.ToString())
 		}
-		let hdrHint = if hdrCount * 2 <= rr.Remaining() { hdrCount } else { rr.Remaining() / 2 }
-		let hdrs = List[RecordHeader].WithCapacity(if hdrHint > 0 { hdrHint } else { 0 })
-		var hi: I64 = 0
-		for hi < hdrCount {
-			let hkLen = try rr.ReadVarint() as I64
-			if hkLen < 0 { return .Err("kafka record batch: negative header key length") }
-			let hk = try rr.ReadRawString(hkLen)
-			let hvLen = try rr.ReadVarint() as I64
-			var hvOpt: ?List[U8] = .None
-			if hvLen >= 0 {
-				let hv = try rr.ReadRawBytes(hvLen)
-				hvOpt = .Some(hv)
+		let hdrs: List[RecordHeader] = if hdrCount == 0 {
+			let empty: List[RecordHeader] = []
+			empty
+		} else {
+			let hdrHint = if hdrCount * 2 <= br.Remaining() { hdrCount } else { br.Remaining() / 2 }
+			let hlist = List[RecordHeader].WithCapacity(if hdrHint > 0 { hdrHint } else { 0 })
+			var hi: I64 = 0
+			for hi < hdrCount {
+				let hkLen = try br.ReadVarint() as I64
+				if hkLen < 0 { return .Err("kafka record batch: negative header key length") }
+				let hk = try br.ReadRawString(hkLen)
+				let hvLen = try br.ReadVarint() as I64
+				var hvOpt: ?List[U8] = .None
+				if hvLen >= 0 {
+					let hv = try br.ReadRawBytes(hvLen)
+					hvOpt = .Some(hv)
+				}
+				hlist.Push(RecordHeader{ key: hk; value: hvOpt })
+				hi += 1
 			}
-			hdrs.Push(RecordHeader{ key: hk; value: hvOpt })
-			hi += 1
+			hlist
 		}
 
 		records.Push(Record{
@@ -492,6 +567,7 @@ fun DecodeRecordBatchAtInternal(buf: List[U8], start: I64, maxFrameBytes: I64) -
 			headers: hdrs
 		})
 
+		br.end = savedEnd
 		br.pos = recEnd
 		i += 1
 	}

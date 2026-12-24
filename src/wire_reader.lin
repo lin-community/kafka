@@ -125,18 +125,29 @@ def WireReader {
 	pub fun ReadUvarint32(var self) -> U32 ! String {
 		var result: U32 = 0 as U32
 		var shift: I64 = 0
-		for {
-			let b = try self.ReadU8()
+		var pos = self.pos
+		let end = self.end
+		for pos < end {
+			let b = self.buf[pos]
+			pos += 1
 			if shift == 28 && b & 0xF0 as U8 != 0 as U8 {
+				self.pos = pos
 				return .Err("kafka wire: uvarint32 overflow")
 			}
 			let low = (b & 0x7F as U8) as U32
 			result = result | low << shift as U32
-			if b & 0x80 as U8 == 0 as U8 { return .Ok(result) }
+			if b & 0x80 as U8 == 0 as U8 {
+				self.pos = pos
+				return .Ok(result)
+			}
 			shift += 7
-			if shift > 28 { return .Err("kafka wire: uvarint32 exceeds 5 bytes") }
+			if shift > 28 {
+				self.pos = pos
+				return .Err("kafka wire: uvarint32 exceeds 5 bytes")
+			}
 		}
-		.Err("kafka wire: uvarint32 truncated")
+		self.pos = pos
+		.Err("kafka wire: unexpected end of buffer (need 1 bytes, have 0)")
 	}
 
 	/// Reads an unsigned 64-bit base-128 varint.
@@ -144,23 +155,43 @@ def WireReader {
 	pub fun ReadUvarint64(var self) -> U64 ! String {
 		var result: U64 = 0 as U64
 		var shift: I64 = 0
-		for {
-			let b = try self.ReadU8()
+		var pos = self.pos
+		let end = self.end
+		for pos < end {
+			let b = self.buf[pos]
+			pos += 1
 			if shift == 63 && b & 0xFE as U8 != 0 as U8 {
+				self.pos = pos
 				return .Err("kafka wire: uvarint64 overflow")
 			}
 			let low = (b & 0x7F as U8) as U64
 			result = result | low << shift as U64
-			if b & 0x80 as U8 == 0 as U8 { return .Ok(result) }
+			if b & 0x80 as U8 == 0 as U8 {
+				self.pos = pos
+				return .Ok(result)
+			}
 			shift += 7
-			if shift > 63 { return .Err("kafka wire: uvarint64 exceeds 10 bytes") }
+			if shift > 63 {
+				self.pos = pos
+				return .Err("kafka wire: uvarint64 exceeds 10 bytes")
+			}
 		}
-		.Err("kafka wire: uvarint64 truncated")
+		self.pos = pos
+		.Err("kafka wire: unexpected end of buffer (need 1 bytes, have 0)")
 	}
 
 	/// Reads a signed ZigZag-encoded 32-bit varint (`VARINT`).
 
 	pub fun ReadVarint(var self) -> I32 ! String {
+		if self.pos < self.end {
+			let b = self.buf[self.pos]
+			if b < 0x80 as U8 {
+				self.pos += 1
+				let u = b as U32
+				let mag = (u >> 1) as I32
+				return .Ok(if u & 1 as U32 == 0 as U32 { mag } else { -mag - 1 as I32 })
+			}
+		}
 		let u = try self.ReadUvarint32()
 		.Ok(ZigZagDecode32(u))
 	}
@@ -168,6 +199,15 @@ def WireReader {
 	/// Reads a signed ZigZag-encoded 64-bit varint (`VARLONG`).
 
 	pub fun ReadVarlong(var self) -> I64 ! String {
+		if self.pos < self.end {
+			let b = self.buf[self.pos]
+			if b < 0x80 as U8 {
+				self.pos += 1
+				let u = b as U64
+				let mag = (u >> 1) as I64
+				return .Ok(if u & 1 as U64 == 0 as U64 { mag } else { -mag - 1 as I64 })
+			}
+		}
 		let u = try self.ReadUvarint64()
 		.Ok(ZigZagDecode64(u))
 	}

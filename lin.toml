@@ -1,6 +1,6 @@
 [package]
 name = "kafka"
-version = "0.2.1"
+version = "0.2.2"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin Apache Kafka binary wire protocol client with CRC32C, RecordBatch v2, Produce/Fetch/Metadata/Admin/Consumer-Group APIs, and Producer/Consumer helpers."
