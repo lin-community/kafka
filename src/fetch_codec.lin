@@ -1,0 +1,453 @@
+/// Encodes a framed `OffsetCommit` request (v2–v7).
+fun EncodeOffsetCommitRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: OffsetCommitRequest, maxFrameBytes: I64) -> List[U8] ! String {
+	if apiVersion < 2 as I16 || apiVersion > 7 as I16 {
+		return .Err("kafka: unsupported OffsetCommit version " + (apiVersion as I64).ToString() + " (supported: 2..7)")
+	}
+	var estimate: I64 = 4 + 32 + 32 + req.groupId.Len() + req.memberId.Len()
+	if let .Some(gi) = req.groupInstanceId {
+		estimate += gi.Len()
+	}
+	var ei: I64 = 0
+	for ei < req.topics.Len() {
+		let et = req.topics[ei]
+		estimate += et.name.Len() + 8 + et.partitions.Len() * 24
+		var epi: I64 = 0
+		for epi < et.partitions.Len() {
+			let p = et.partitions[epi]
+			if let .Some(md) = p.committedMetadata {
+				estimate += md.Len()
+			}
+			epi += 1
+		}
+		ei += 1
+	}
+	var w = WireWriter.NewFramedWithCapacity(estimate)
+	let hdr = RequestHeader.New(API_OFFSET_COMMIT, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+
+	w.WriteString(req.groupId)
+	w.WriteI32(req.generationId)
+	w.WriteString(req.memberId)
+	if apiVersion >= 7 as I16 {
+		w.WriteNullableString(req.groupInstanceId)
+	}
+	if apiVersion >= 2 as I16 && apiVersion <= 4 as I16 {
+		w.WriteI64(req.retentionTimeMs)
+	}
+
+	w.WriteArrayLen(req.topics.Len())
+	var ti: I64 = 0
+	for ti < req.topics.Len() {
+		let t = req.topics[ti]
+		w.WriteString(t.name)
+		w.WriteArrayLen(t.partitions.Len())
+		var pi: I64 = 0
+		for pi < t.partitions.Len() {
+			let p = t.partitions[pi]
+			w.WriteI32(p.partitionIndex)
+			w.WriteI64(p.committedOffset)
+			if apiVersion >= 6 as I16 {
+				w.WriteI32(p.committedLeaderEpoch)
+			}
+			w.WriteNullableString(p.committedMetadata)
+			pi += 1
+		}
+		ti += 1
+	}
+
+	FinishKafkaFrameWithLimit(var w, maxFrameBytes)
+}
+
+pub fun EncodeOffsetCommitRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: OffsetCommitRequest) -> List[U8] ! String {
+	EncodeOffsetCommitRequestInternal(apiVersion, correlationId, clientId, req, DEFAULT_MAX_FRAME_BYTES)
+}
+
+pub fun EncodeOffsetCommitRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: ?String, req: OffsetCommitRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
+	match EncodeOffsetCommitRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Decodes an `OffsetCommit` response (v2–v7) from unframed payload bytes.
+fun DecodeOffsetCommitResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> OffsetCommitResponse ! String {
+	try ValidateKafkaMessageSize(payload, maxFrameBytes)
+	if apiVersion < 2 as I16 || apiVersion > 7 as I16 {
+		return .Err("kafka: unsupported OffsetCommit version " + (apiVersion as I64).ToString() + " (supported: 2..7)")
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+
+	var throttleMs: I32 = 0 as I32
+	if apiVersion >= 3 as I16 {
+		throttleMs = try r.ReadI32()
+	}
+
+	let topicCount = try r.ReadArrayLen()
+	let topics = List[OffsetCommitTopicResult].WithCapacity(DecodeCapacity(topicCount, r.Remaining(), 8))
+	var ti: I64 = 0
+	for ti < topicCount {
+		let name = try r.ReadString()
+		let partCount = try r.ReadArrayLen()
+		let parts = List[OffsetCommitPartitionResult].WithCapacity(DecodeCapacity(partCount, r.Remaining(), 6))
+		var pi: I64 = 0
+		for pi < partCount {
+			let idx = try r.ReadI32()
+			let ec = KafkaErrorCode.FromCode(try r.ReadI16())
+			parts.Push(OffsetCommitPartitionResult{ partitionIndex: idx; errorCode: ec })
+			pi += 1
+		}
+		topics.Push(OffsetCommitTopicResult{ name: name; partitions: parts })
+		ti += 1
+	}
+
+	.Ok(OffsetCommitResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		topics: topics
+	})
+}
+
+pub fun DecodeOffsetCommitResponse(apiVersion: I16, payload: List[U8]) -> OffsetCommitResponse ! String {
+	DecodeOffsetCommitResponseInternal(apiVersion, payload, DEFAULT_MAX_FRAME_BYTES)
+}
+
+pub fun DecodeOffsetCommitResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> OffsetCommitResponse ! KafkaError {
+	match DecodeOffsetCommitResponseInternal(apiVersion, payload, maxFrameBytes) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Topic/partition filter entry in `OffsetFetchRequest`.
+pub struct OffsetFetchTopicRequest {
+	pub name: String
+	pub partitionIndexes: List[I32]
+}
+
+/// Request payload for `OffsetFetch` (v1–v5).
+pub struct OffsetFetchRequest {
+	pub groupId: String
+	/// `.None` requests all committed offsets for the group (supported in v2+).
+	pub topics: ?List[OffsetFetchTopicRequest]
+}
+
+/// Per-partition committed offset result in `OffsetFetchResponse`.
+pub struct OffsetFetchPartitionResult {
+	pub partitionIndex: I32
+	pub committedOffset: I64
+	pub committedLeaderEpoch: I32
+	pub metadata: ?String
+	pub errorCode: KafkaErrorCode
+}
+
+/// Per-topic results in `OffsetFetchResponse`.
+pub struct OffsetFetchTopicResult {
+	pub name: String
+	pub partitions: List[OffsetFetchPartitionResult]
+}
+
+/// Decoded `OffsetFetch` response (v1–v5).
+pub struct OffsetFetchResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub topics: List[OffsetFetchTopicResult]
+	pub errorCode: KafkaErrorCode
+}
+
+/// Encodes a framed `OffsetFetch` request (v1–v5).
+fun EncodeOffsetFetchRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: OffsetFetchRequest, maxFrameBytes: I64) -> List[U8] ! String {
+	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
+		return .Err("kafka: unsupported OffsetFetch version " + (apiVersion as I64).ToString() + " (supported: 1..5)")
+	}
+	var estimate: I64 = 4 + 32 + 16 + req.groupId.Len()
+	if let .Some(ts) = req.topics {
+		estimate += ts.Len() * 4
+		var ei: I64 = 0
+		for ei < ts.Len() {
+			let et = ts[ei]
+			estimate += et.name.Len() + 4 + et.partitionIndexes.Len() * 4
+			ei += 1
+		}
+	}
+	var w = WireWriter.NewFramedWithCapacity(estimate)
+	let hdr = RequestHeader.New(API_OFFSET_FETCH, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+
+	w.WriteString(req.groupId)
+	match req.topics {
+		.None => {
+			if apiVersion < 2 as I16 {
+				w.WriteArrayLen(0)
+			} else {
+				w.WriteArrayLen(-1)
+			}
+		}
+		.Some(ts) => {
+			w.WriteArrayLen(ts.Len())
+			var ti: I64 = 0
+			for ti < ts.Len() {
+				let t = ts[ti]
+				w.WriteString(t.name)
+				w.WriteArrayLen(t.partitionIndexes.Len())
+				var pi: I64 = 0
+				for pi < t.partitionIndexes.Len() {
+					w.WriteI32(t.partitionIndexes[pi])
+					pi += 1
+				}
+				ti += 1
+			}
+		}
+	}
+
+	FinishKafkaFrameWithLimit(var w, maxFrameBytes)
+}
+
+pub fun EncodeOffsetFetchRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: OffsetFetchRequest) -> List[U8] ! String {
+	EncodeOffsetFetchRequestInternal(apiVersion, correlationId, clientId, req, DEFAULT_MAX_FRAME_BYTES)
+}
+
+pub fun EncodeOffsetFetchRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: ?String, req: OffsetFetchRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
+	match EncodeOffsetFetchRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Decodes an `OffsetFetch` response (v1–v5) from unframed payload bytes.
+fun DecodeOffsetFetchResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> OffsetFetchResponse ! String {
+	try ValidateKafkaMessageSize(payload, maxFrameBytes)
+	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
+		return .Err("kafka: unsupported OffsetFetch version " + (apiVersion as I64).ToString() + " (supported: 1..5)")
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+
+	var throttleMs: I32 = 0 as I32
+	if apiVersion >= 3 as I16 {
+		throttleMs = try r.ReadI32()
+	}
+
+	let topicCount = try r.ReadArrayLen()
+	let topics = List[OffsetFetchTopicResult].WithCapacity(DecodeCapacity(topicCount, r.Remaining(), 8))
+	var ti: I64 = 0
+	for ti < topicCount {
+		let name = try r.ReadString()
+		let partCount = try r.ReadArrayLen()
+		let parts = List[OffsetFetchPartitionResult].WithCapacity(DecodeCapacity(partCount, r.Remaining(), 14))
+		var pi: I64 = 0
+		for pi < partCount {
+			let idx = try r.ReadI32()
+			let off = try r.ReadI64()
+			var epoch: I32 = -1 as I32
+			if apiVersion >= 5 as I16 {
+				epoch = try r.ReadI32()
+			}
+			let meta = try r.ReadNullableString()
+			let ec = KafkaErrorCode.FromCode(try r.ReadI16())
+			parts.Push(OffsetFetchPartitionResult{
+				partitionIndex: idx
+				committedOffset: off
+				committedLeaderEpoch: epoch
+				metadata: meta
+				errorCode: ec
+			})
+			pi += 1
+		}
+		topics.Push(OffsetFetchTopicResult{ name: name; partitions: parts })
+		ti += 1
+	}
+
+	var topErr: KafkaErrorCode = .None
+	if apiVersion >= 2 as I16 {
+		topErr = KafkaErrorCode.FromCode(try r.ReadI16())
+	}
+
+	.Ok(OffsetFetchResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		topics: topics
+		errorCode: topErr
+	})
+}
+
+pub fun DecodeOffsetFetchResponse(apiVersion: I16, payload: List[U8]) -> OffsetFetchResponse ! String {
+	DecodeOffsetFetchResponseInternal(apiVersion, payload, DEFAULT_MAX_FRAME_BYTES)
+}
+
+pub fun DecodeOffsetFetchResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> OffsetFetchResponse ! KafkaError {
+	match DecodeOffsetFetchResponseInternal(apiVersion, payload, maxFrameBytes) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+// --- Structured-error additive variants (preserve legacy `! String` signatures) ---
+
+/// Structured-error variant of `EncodeApiVersionsRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun EncodeApiVersionsRequestWithError(apiVersion: I16, correlationId: I32, clientId: ?String, req: ApiVersionsRequest) -> List[U8] ! KafkaError {
+	match EncodeApiVersionsRequest(apiVersion, correlationId, clientId, req) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `DecodeApiVersionsResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun DecodeApiVersionsResponseWithError(apiVersion: I16, payload: List[U8]) -> ApiVersionsResponse ! KafkaError {
+	match DecodeApiVersionsResponse(apiVersion, payload) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `EncodeMetadataRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun EncodeMetadataRequestWithError(apiVersion: I16, correlationId: I32, clientId: ?String, req: MetadataRequest) -> List[U8] ! KafkaError {
+	match EncodeMetadataRequest(apiVersion, correlationId, clientId, req) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `DecodeMetadataResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun DecodeMetadataResponseWithError(apiVersion: I16, payload: List[U8]) -> MetadataResponse ! KafkaError {
+	match DecodeMetadataResponse(apiVersion, payload) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `EncodeCreateTopicsRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun EncodeCreateTopicsRequestWithError(apiVersion: I16, correlationId: I32, clientId: ?String, req: CreateTopicsRequest) -> List[U8] ! KafkaError {
+	match EncodeCreateTopicsRequest(apiVersion, correlationId, clientId, req) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `DecodeCreateTopicsResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun DecodeCreateTopicsResponseWithError(apiVersion: I16, payload: List[U8]) -> CreateTopicsResponse ! KafkaError {
+	match DecodeCreateTopicsResponse(apiVersion, payload) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `EncodeDeleteTopicsRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun EncodeDeleteTopicsRequestWithError(apiVersion: I16, correlationId: I32, clientId: ?String, req: DeleteTopicsRequest) -> List[U8] ! KafkaError {
+	match EncodeDeleteTopicsRequest(apiVersion, correlationId, clientId, req) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `DecodeDeleteTopicsResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun DecodeDeleteTopicsResponseWithError(apiVersion: I16, payload: List[U8]) -> DeleteTopicsResponse ! KafkaError {
+	match DecodeDeleteTopicsResponse(apiVersion, payload) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `EncodeProduceRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun EncodeProduceRequestWithError(apiVersion: I16, correlationId: I32, clientId: ?String, req: ProduceRequest) -> List[U8] ! KafkaError {
+	match EncodeProduceRequest(apiVersion, correlationId, clientId, req) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `DecodeProduceResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun DecodeProduceResponseWithError(apiVersion: I16, payload: List[U8]) -> ProduceResponse ! KafkaError {
+	match DecodeProduceResponse(apiVersion, payload) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `EncodeFetchRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun EncodeFetchRequestWithError(apiVersion: I16, correlationId: I32, clientId: ?String, req: FetchRequest) -> List[U8] ! KafkaError {
+	match EncodeFetchRequest(apiVersion, correlationId, clientId, req) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `DecodeFetchResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun DecodeFetchResponseWithError(apiVersion: I16, payload: List[U8]) -> FetchResponse ! KafkaError {
+	match DecodeFetchResponse(apiVersion, payload) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `DecodeFetchResponseBatches` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun DecodeFetchResponseBatchesWithError(apiVersion: I16, payload: List[U8]) -> FetchResponse ! KafkaError {
+	match DecodeFetchResponseBatches(apiVersion, payload) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `EncodeListOffsetsRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun EncodeListOffsetsRequestWithError(apiVersion: I16, correlationId: I32, clientId: ?String, req: ListOffsetsRequest) -> List[U8] ! KafkaError {
+	match EncodeListOffsetsRequest(apiVersion, correlationId, clientId, req) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `DecodeListOffsetsResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun DecodeListOffsetsResponseWithError(apiVersion: I16, payload: List[U8]) -> ListOffsetsResponse ! KafkaError {
+	match DecodeListOffsetsResponse(apiVersion, payload) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `EncodeFindCoordinatorRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun EncodeFindCoordinatorRequestWithError(apiVersion: I16, correlationId: I32, clientId: ?String, req: FindCoordinatorRequest) -> List[U8] ! KafkaError {
+	match EncodeFindCoordinatorRequest(apiVersion, correlationId, clientId, req) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `DecodeFindCoordinatorResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun DecodeFindCoordinatorResponseWithError(apiVersion: I16, payload: List[U8]) -> FindCoordinatorResponse ! KafkaError {
+	match DecodeFindCoordinatorResponse(apiVersion, payload) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `EncodeOffsetCommitRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun EncodeOffsetCommitRequestWithError(apiVersion: I16, correlationId: I32, clientId: ?String, req: OffsetCommitRequest) -> List[U8] ! KafkaError {
+	match EncodeOffsetCommitRequest(apiVersion, correlationId, clientId, req) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `DecodeOffsetCommitResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun DecodeOffsetCommitResponseWithError(apiVersion: I16, payload: List[U8]) -> OffsetCommitResponse ! KafkaError {
+	match DecodeOffsetCommitResponse(apiVersion, payload) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `EncodeOffsetFetchRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun EncodeOffsetFetchRequestWithError(apiVersion: I16, correlationId: I32, clientId: ?String, req: OffsetFetchRequest) -> List[U8] ! KafkaError {
+	match EncodeOffsetFetchRequest(apiVersion, correlationId, clientId, req) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}
+
+/// Structured-error variant of `DecodeOffsetFetchResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+pub fun DecodeOffsetFetchResponseWithError(apiVersion: I16, payload: List[U8]) -> OffsetFetchResponse ! KafkaError {
+	match DecodeOffsetFetchResponse(apiVersion, payload) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(KafkaError.Codec(e))
+	}
+}

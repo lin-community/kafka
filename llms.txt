@@ -1,0 +1,390 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+High-level pure-Lin Apache Kafka client (`KafkaClient`), `Producer`, and
+- `pub const DEFAULT_KAFKA_PORT: I64`
+- `pub struct KafkaConfig { pub host: String pub port: I64 pub clientId: String pub connectTimeoutMs: I64 pub readTimeoutMs: I64 pub writeTimeoutMs: I64 pub maxFrameBytes: I64 pub tlsEnabled: Bool pub rootCaPem: String pub serverName: String pub acks: I16 pub produceTimeoutMs: I32 pub fetchMaxWaitMs: I32 pub fetchMinBytes: I32 pub fetchMaxBytes: I32 }`
+- `pub fun KafkaConfig.Default() -> KafkaConfig` — Default Apache Kafka broker TCP port.
+- `pub fun KafkaConfig.New(host: String, port: I64) -> KafkaConfig` — Creates a `KafkaConfig` for `host:port`.
+- `pub fun KafkaConfig.FromAddr(addr: String) -> Result[KafkaConfig,KafkaError]` — Parses a broker address string (`"host:port"`, `"host"`, or `"kafka://host:port"`).
+- `pub fun KafkaConfig.WithClientId(self, clientId: String) -> KafkaConfig` — Returns a copy with a custom `clientId`.
+- `pub fun KafkaConfig.WithAcks(self, acks: I16) -> KafkaConfig` — Returns a copy with a custom `acks` mode (`ACKS_NONE`, `ACKS_LEADER`, `ACKS_ALL`).
+- `pub fun KafkaConfig.WithReadTimeoutMs(self, readTimeoutMs: I64) -> KafkaConfig` — Returns a copy with a custom socket `readTimeoutMs`.
+- `pub fun KafkaConfig.WithWriteTimeoutMs(self, writeTimeoutMs: I64) -> KafkaConfig` — Returns a copy with a custom socket `writeTimeoutMs`.
+- `pub fun KafkaConfig.WithMaxFrameBytes(self, maxFrameBytes: I64) -> KafkaConfig` — Returns a copy with a custom maximum Kafka frame payload size in bytes.
+- `pub fun KafkaConfig.WithTls(self, rootCaPem: String, serverName: String) -> KafkaConfig` — Returns a copy with TLS 1.3 enabled, optionally pinning a custom root CA PEM
+- `pub fun KafkaConfig.WithTlsEnabled(self, enabled: Bool) -> KafkaConfig` — Returns a copy with TLS enabled or disabled.
+- `pub fun KafkaConfig.EffectiveMaxFrameBytes(self) -> I64` — Returns the effective maximum frame payload size (`maxFrameBytes <= 0` uses
+- `pub fun KafkaClient.ProduceBatch(var self, topic: String, partition: I32, records: List[Record]) -> Result[ProducePartitionResult,KafkaError]`
+- `pub fun KafkaClient.ProducePipelined(var self, items: List[ProduceItem]) -> Result[List[ProducePartitionResult],KafkaError]` — Pipelines multiple `Produce` v5 requests in flight over the same TCP connection.
+- `pub fun KafkaClient.Fetch(var self, topic: String, partition: I32, offset: I64, maxBytes: I32) -> Result[FetchPartitionResult,KafkaError]` — Fetches records starting at `offset` from `(topic, partition)` using `Fetch` v5.
+- `pub fun KafkaClient.FetchBatches(var self, topic: String, partition: I32, offset: I64, maxBytes: I32) -> Result[FetchPartitionResult,KafkaError]` — Fetches batches starting at `offset` from `(topic, partition)` without flattening
+- `pub fun KafkaClient.FindCoordinator(var self, groupId: String) -> Result[FindCoordinatorResponse,KafkaError]` — Discovers the coordinator broker for consumer group `groupId` using `FindCoordinator` v2.
+- `pub fun KafkaClient.CommitOffset(var self, groupId: String, topic: String, partition: I32, offset: I64, metadata: Option[String]) -> Result[Unit,KafkaError]` — Commits an offset for `(groupId, topic, partition)` using standalone `OffsetCommit` v3.
+- `pub fun KafkaClient.FetchOffset(var self, groupId: String, topic: String, partition: I32) -> Result[OffsetFetchPartitionResult,KafkaError]` — Fetches the last committed offset for `(groupId, topic, partition)` using `OffsetFetch` v3.
+- `pub struct Producer { pub client: KafkaClient pub defaultTopic: String }`
+- `pub fun Producer.Connect(addr: String, defaultTopic: String) -> Result[Producer,KafkaError]` — High-level Kafka producer helper bound to a default topic.
+- `pub fun Producer.ConnectConfig(config: KafkaConfig, defaultTopic: String) -> Result[Producer,KafkaError]` — Connects using an explicit `KafkaConfig` and creates a `Producer` targeting `defaultTopic`.
+- `pub fun Producer.FromClient(client: KafkaClient, defaultTopic: String) -> Producer` — Wraps an existing `KafkaClient` in a `Producer`.
+- `pub fun Producer.Send(var self, partition: I32, key: Option[List[U8]], value: Option[List[U8]], headers: List[RecordHeader]) -> Result[I64,KafkaError]` — Produces a single record to `defaultTopic` on `partition`, returning its assigned offset.
+- `pub fun Producer.SendString(var self, partition: I32, key: String, value: String) -> Result[I64,KafkaError]` — Produces a single UTF-8 string key/value record to `defaultTopic` on `partition`.
+- `pub fun Producer.SendTo(var self, topic: String, partition: I32, key: Option[List[U8]], value: Option[List[U8]], headers: List[RecordHeader]) -> Result[I64,KafkaError]` — Produces a single record to an explicit `topic` and `partition`, returning its assigned offset.
+- `pub fun Producer.SendBatch(var self, partition: I32, records: List[Record]) -> Result[I64,KafkaError]` — Produces a batch of records to `defaultTopic` on `partition`, returning the batch's base offset.
+- `pub fun Producer.SendPipelined(var self, partition: I32, batches: List[List[Record]]) -> Result[List[I64],KafkaError]` — Pipelines multiple record batches in flight to `defaultTopic` on `partition`, returning each batch's base offset.
+- `pub fun Producer.Close(var self)` — Closes the underlying `KafkaClient`.
+- `pub struct Consumer { pub client: KafkaClient pub groupId: String pub topic: String pub partition: I32 pub nextOffset: I64 pub maxBytes: I32 }`
+- `pub fun Consumer.Connect(addr: String, groupId: String, topic: String, partition: I32) -> Result[Consumer,KafkaError]` — High-level single-partition Kafka consumer helper with offset tracking and group commits.
+- `pub fun Consumer.ConnectConfig(config: KafkaConfig, groupId: String, topic: String, partition: I32) -> Result[Consumer,KafkaError]` — Connects using an explicit `KafkaConfig` and creates a `Consumer`.
+- `pub fun Consumer.FromClient(client: KafkaClient, groupId: String, topic: String, partition: I32) -> Consumer` — Wraps an existing `KafkaClient` in a `Consumer`.
+- `pub fun Consumer.Position(self) -> I64` — Returns the next offset that will be fetched by `Poll`.
+- `pub fun Consumer.Seek(var self, offset: I64)` — Seeks the consumer's next fetch offset directly to `offset`.
+- `pub fun Consumer.SeekToBeginning(var self) -> Result[I64,KafkaError]` — Seeks to the partition's earliest offset via `ListOffsets` and returns it.
+- `pub fun Consumer.SeekToEnd(var self) -> Result[I64,KafkaError]` — Seeks to the partition's latest (log-end) offset via `ListOffsets` and returns it.
+- `pub fun Consumer.SeekToCommitted(var self) -> Result[I64,KafkaError]` — Seeks to the group's last committed offset (falling back to earliest if none committed).
+- `pub fun Consumer.Poll(var self) -> Result[List[Record],KafkaError]` — Polls for records starting at `self.nextOffset` and advances `self.nextOffset`
+- `pub fun Consumer.Commit(var self) -> Result[Unit,KafkaError]` — Commits `self.nextOffset` for `(self.groupId, self.topic, self.partition)`.
+- `pub fun Consumer.Close(var self)` — Closes the underlying `KafkaClient`.
+- `pub const CRC32C_POLY: U32` — Reflected Castagnoli polynomial (`0x82F63B78`, RFC 3720 / iSCSI).
+- `pub fun Crc32cUpdate(initial: U32, data: List[U8], start: I64, end: I64) -> U32` — Incrementally updates a CRC32C checksum over `data[start..end]` using
+- `pub fun Crc32cRange(data: List[U8], start: I64, end: I64) -> U32` — Computes the CRC32C (Castagnoli) checksum over `data[start..end]`.
+- `pub fun Crc32c(data: List[U8]) -> U32` — Computes the CRC32C (Castagnoli) checksum over all bytes in `data`.
+- `pub fun Crc32cString(s: String) -> U32` — Computes the CRC32C (Castagnoli) checksum over the raw UTF-8 bytes of `s`.
+- `pub enum KafkaErrorCode { UnknownServerError None OffsetOutOfRange CorruptMessage UnknownTopicOrPartition InvalidFetchSize LeaderNotAvailable NotLeaderOrFollower RequestTimedOut BrokerNotAvailable ReplicaNotAvailable MessageTooLarge StaleControllerEpoch OffsetMetadataTooLarge NetworkException CoordinatorLoadInProgress CoordinatorNotAvailable NotCoordinator InvalidTopicException RecordListTooLarge NotEnoughReplicas NotEnoughReplicasAfterAppend InvalidRequiredAcks IllegalGeneration InconsistentGroupProtocol InvalidGroupId UnknownMemberId InvalidSessionTimeout RebalanceInProgress InvalidCommitOffsetSize TopicAuthorizationFailed GroupAuthorizationFailed ClusterAuthorizationFailed InvalidTimestamp UnsupportedSaslMechanism IllegalSaslState UnsupportedVersion TopicAlreadyExists InvalidPartitions InvalidReplicationFactor InvalidReplicaAssignment InvalidConfig NotController InvalidRequest UnsupportedForMessageFormat PolicyViolation OutOfOrderSequenceNumber DuplicateSequenceNumber InvalidProducerEpoch InvalidTxnState InvalidProducerIdMapping InvalidTransactionTimeout ConcurrentTransactions TransactionCoordinatorFenced TransactionalIdAuthorizationFailed SecurityDisabled OperationNotAttempted KafkaStorageError LogDirNotFound SaslAuthenticationFailed UnknownProducerId ReassignmentInProgress DelegationTokenAuthDisabled DelegationTokenNotFound DelegationTokenOwnerMismatch DelegationTokenRequestNotAllowed DelegationTokenAuthorizationFailed DelegationTokenExpired InvalidPrincipalType NonEmptyGroup GroupIdNotFound FetchSessionIdNotFound InvalidFetchSessionEpoch ListenerNotFound TopicDeletionDisabled FencedLeaderEpoch UnknownLeaderEpoch UnsupportedCompressionType StaleBrokerEpoch OffsetNotAvailable MemberIdRequired PreferredLeaderNotAvailable GroupMaxSizeReached FencedInstanceId Unknown(I16) }` — Canonical Apache Kafka protocol error codes (`INT16`).
+- `pub fun KafkaErrorCode.FromCode(code: I16) -> KafkaErrorCode` — Decodes a signed 16-bit Kafka wire error code into a `KafkaErrorCode`.
+- `pub fun KafkaErrorCode.Code(self) -> I16` — Returns the wire `INT16` numeric code for this error.
+- `pub fun KafkaErrorCode.IsOk(self) -> Bool` — Returns `true` if this error code represents success (`None` / `0`).
+- `pub fun KafkaErrorCode.IsRetriable(self) -> Bool` — Returns `true` for standard retriable Kafka broker error codes.
+- `pub fun KafkaErrorCode.Name(self) -> String` — Returns the canonical Kafka constant name for this error code.
+- `pub fun KafkaErrorCode.Eq(self, other: KafkaErrorCode) -> Bool`
+- `pub struct KafkaError { pub code: KafkaErrorCode pub message: String pub isProtocolError: Bool }` — Structured Kafka client or broker protocol error.
+- `pub fun KafkaError.Client(message: String) -> KafkaError` — Constructs a client/transport/codec error (`isProtocolError = false`).
+- `pub fun KafkaError.Protocol(code: KafkaErrorCode, message: String) -> KafkaError` — Constructs a broker protocol error with a canonical `KafkaErrorCode`.
+- `pub fun KafkaError.FromWireCode(rawCode: I16, context: String) -> KafkaError` — Constructs a broker protocol error from a raw `INT16` wire code and context label.
+- `pub fun KafkaError.Codec(message: String) -> KafkaError` — Constructs a wire-codec error preserving a structured `KafkaErrorCode.CorruptMessage` context when needed.
+- `pub fun KafkaError.Transport(message: String) -> KafkaError` — Constructs a network/transport error (`isProtocolError = false`).
+- `pub fun KafkaError.ErrorCode(self) -> Option[KafkaErrorCode]` — Returns the structured broker `KafkaErrorCode` if this error carries a non-success code,
+- `pub fun KafkaError.IsRetriable(self) -> Bool` — Returns `true` if this error represents a retriable Kafka error code.
+- `pub fun KafkaError.ToString(self) -> String` — Formats this error as a human-readable string.
+- `pub fun EncodeOffsetCommitRequest(apiVersion: I16, correlationId: I32, clientId: Option[String], req: OffsetCommitRequest) -> Result[List[U8],String]`
+- `pub fun EncodeOffsetCommitRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: Option[String], req: OffsetCommitRequest, maxFrameBytes: I64) -> Result[List[U8],KafkaError]`
+- `pub fun DecodeOffsetCommitResponse(apiVersion: I16, payload: List[U8]) -> Result[OffsetCommitResponse,String]`
+- `pub fun DecodeOffsetCommitResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> Result[OffsetCommitResponse,KafkaError]`
+- `pub struct OffsetFetchTopicRequest { pub name: String pub partitionIndexes: List[I32] }` — Topic/partition filter entry in `OffsetFetchRequest`.
+- `pub struct OffsetFetchRequest { pub groupId: String pub topics: Option[List[OffsetFetchTopicRequest]] }` — Request payload for `OffsetFetch` (v1–v5).
+- `pub struct OffsetFetchPartitionResult { pub partitionIndex: I32 pub committedOffset: I64 pub committedLeaderEpoch: I32 pub metadata: Option[String] pub errorCode: KafkaErrorCode }` — Per-partition committed offset result in `OffsetFetchResponse`.
+- `pub struct OffsetFetchTopicResult { pub name: String pub partitions: List[OffsetFetchPartitionResult] }` — Per-topic results in `OffsetFetchResponse`.
+- `pub struct OffsetFetchResponse { pub correlationId: I32 pub throttleTimeMs: I32 pub topics: List[OffsetFetchTopicResult] pub errorCode: KafkaErrorCode }` — Decoded `OffsetFetch` response (v1–v5).
+- `pub fun EncodeOffsetFetchRequest(apiVersion: I16, correlationId: I32, clientId: Option[String], req: OffsetFetchRequest) -> Result[List[U8],String]`
+- `pub fun EncodeOffsetFetchRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: Option[String], req: OffsetFetchRequest, maxFrameBytes: I64) -> Result[List[U8],KafkaError]`
+- `pub fun DecodeOffsetFetchResponse(apiVersion: I16, payload: List[U8]) -> Result[OffsetFetchResponse,String]`
+- `pub fun DecodeOffsetFetchResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> Result[OffsetFetchResponse,KafkaError]`
+- `pub fun EncodeApiVersionsRequestWithError(apiVersion: I16, correlationId: I32, clientId: Option[String], req: ApiVersionsRequest) -> Result[List[U8],KafkaError]` — Structured-error variant of `EncodeApiVersionsRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun DecodeApiVersionsResponseWithError(apiVersion: I16, payload: List[U8]) -> Result[ApiVersionsResponse,KafkaError]` — Structured-error variant of `DecodeApiVersionsResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun EncodeMetadataRequestWithError(apiVersion: I16, correlationId: I32, clientId: Option[String], req: MetadataRequest) -> Result[List[U8],KafkaError]` — Structured-error variant of `EncodeMetadataRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun DecodeMetadataResponseWithError(apiVersion: I16, payload: List[U8]) -> Result[MetadataResponse,KafkaError]` — Structured-error variant of `DecodeMetadataResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun EncodeCreateTopicsRequestWithError(apiVersion: I16, correlationId: I32, clientId: Option[String], req: CreateTopicsRequest) -> Result[List[U8],KafkaError]` — Structured-error variant of `EncodeCreateTopicsRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun DecodeCreateTopicsResponseWithError(apiVersion: I16, payload: List[U8]) -> Result[CreateTopicsResponse,KafkaError]` — Structured-error variant of `DecodeCreateTopicsResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun EncodeDeleteTopicsRequestWithError(apiVersion: I16, correlationId: I32, clientId: Option[String], req: DeleteTopicsRequest) -> Result[List[U8],KafkaError]` — Structured-error variant of `EncodeDeleteTopicsRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun DecodeDeleteTopicsResponseWithError(apiVersion: I16, payload: List[U8]) -> Result[DeleteTopicsResponse,KafkaError]` — Structured-error variant of `DecodeDeleteTopicsResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun EncodeProduceRequestWithError(apiVersion: I16, correlationId: I32, clientId: Option[String], req: ProduceRequest) -> Result[List[U8],KafkaError]` — Structured-error variant of `EncodeProduceRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun DecodeProduceResponseWithError(apiVersion: I16, payload: List[U8]) -> Result[ProduceResponse,KafkaError]` — Structured-error variant of `DecodeProduceResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun EncodeFetchRequestWithError(apiVersion: I16, correlationId: I32, clientId: Option[String], req: FetchRequest) -> Result[List[U8],KafkaError]` — Structured-error variant of `EncodeFetchRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun DecodeFetchResponseWithError(apiVersion: I16, payload: List[U8]) -> Result[FetchResponse,KafkaError]` — Structured-error variant of `DecodeFetchResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun DecodeFetchResponseBatchesWithError(apiVersion: I16, payload: List[U8]) -> Result[FetchResponse,KafkaError]` — Structured-error variant of `DecodeFetchResponseBatches` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun EncodeListOffsetsRequestWithError(apiVersion: I16, correlationId: I32, clientId: Option[String], req: ListOffsetsRequest) -> Result[List[U8],KafkaError]` — Structured-error variant of `EncodeListOffsetsRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun DecodeListOffsetsResponseWithError(apiVersion: I16, payload: List[U8]) -> Result[ListOffsetsResponse,KafkaError]` — Structured-error variant of `DecodeListOffsetsResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun EncodeFindCoordinatorRequestWithError(apiVersion: I16, correlationId: I32, clientId: Option[String], req: FindCoordinatorRequest) -> Result[List[U8],KafkaError]` — Structured-error variant of `EncodeFindCoordinatorRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun DecodeFindCoordinatorResponseWithError(apiVersion: I16, payload: List[U8]) -> Result[FindCoordinatorResponse,KafkaError]` — Structured-error variant of `DecodeFindCoordinatorResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun EncodeOffsetCommitRequestWithError(apiVersion: I16, correlationId: I32, clientId: Option[String], req: OffsetCommitRequest) -> Result[List[U8],KafkaError]` — Structured-error variant of `EncodeOffsetCommitRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun DecodeOffsetCommitResponseWithError(apiVersion: I16, payload: List[U8]) -> Result[OffsetCommitResponse,KafkaError]` — Structured-error variant of `DecodeOffsetCommitResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun EncodeOffsetFetchRequestWithError(apiVersion: I16, correlationId: I32, clientId: Option[String], req: OffsetFetchRequest) -> Result[List[U8],KafkaError]` — Structured-error variant of `EncodeOffsetFetchRequest` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub fun DecodeOffsetFetchResponseWithError(apiVersion: I16, payload: List[U8]) -> Result[OffsetFetchResponse,KafkaError]` — Structured-error variant of `DecodeOffsetFetchResponse` preserving `KafkaErrorCode` (`CorruptMessage` for codec/version failures).
+- `pub struct CreatableReplicaAssignment { pub partitionIndex: I32 pub brokerIds: List[I32] }` — Manual partition-to-broker assignment entry for `CreateTopics`.
+- `pub struct CreatableTopicConfig { pub name: String pub value: Option[String] }` — Topic-level configuration key/value entry for `CreateTopics`.
+- `pub struct CreatableTopic { pub name: String pub numPartitions: I32 pub replicationFactor: I16 pub assignments: List[CreatableReplicaAssignment] pub configs: List[CreatableTopicConfig] }` — Topic-level configuration key/value entry for `CreateTopics`.
+- `pub fun CreatableTopic.New(name: String, numPartitions: I32, replicationFactor: I16) -> CreatableTopic` — Creates a topic specification with automatic broker assignment and default configs.
+- `pub struct CreateTopicsRequest { pub topics: List[CreatableTopic] pub timeoutMs: I32 pub validateOnly: Bool }` — Request payload for `CreateTopics` (v0 or v3).
+- `pub struct CreateTopicResult { pub name: String pub errorCode: KafkaErrorCode pub errorMessage: Option[String] }` — Per-topic creation result in `CreateTopicsResponse`.
+- `pub struct CreateTopicsResponse { pub correlationId: I32 pub throttleTimeMs: I32 pub topics: List[CreateTopicResult] }` — Decoded `CreateTopics` response (v0 or v3).
+- `pub fun EncodeCreateTopicsRequest(apiVersion: I16, correlationId: I32, clientId: Option[String], req: CreateTopicsRequest) -> Result[List[U8],String]`
+- `pub fun EncodeCreateTopicsRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: Option[String], req: CreateTopicsRequest, maxFrameBytes: I64) -> Result[List[U8],KafkaError]`
+- `pub fun DecodeCreateTopicsResponse(apiVersion: I16, payload: List[U8]) -> Result[CreateTopicsResponse,String]`
+- `pub fun DecodeCreateTopicsResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> Result[CreateTopicsResponse,KafkaError]`
+- `pub struct DeleteTopicsRequest { pub topicNames: List[String] pub timeoutMs: I32 }` — Request payload for `DeleteTopics` (v0 or v3).
+- `pub struct DeleteTopicResult { pub name: String pub errorCode: KafkaErrorCode }` — Per-topic deletion result in `DeleteTopicsResponse`.
+- `pub struct DeleteTopicsResponse { pub correlationId: I32 pub throttleTimeMs: I32 pub responses: List[DeleteTopicResult] }` — Decoded `DeleteTopics` response (v0 or v3).
+- `pub fun EncodeDeleteTopicsRequest(apiVersion: I16, correlationId: I32, clientId: Option[String], req: DeleteTopicsRequest) -> Result[List[U8],String]`
+- `pub fun EncodeDeleteTopicsRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: Option[String], req: DeleteTopicsRequest, maxFrameBytes: I64) -> Result[List[U8],KafkaError]`
+- `pub fun DecodeDeleteTopicsResponse(apiVersion: I16, payload: List[U8]) -> Result[DeleteTopicsResponse,String]`
+- `pub fun DecodeDeleteTopicsResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> Result[DeleteTopicsResponse,KafkaError]`
+- `pub struct ProducePartitionData { pub index: I32 pub records: List[U8] }` — Single partition record-batch payload in a `ProduceRequest`.
+- `pub struct ProduceTopicData { pub name: String pub partitions: List[ProducePartitionData] }` — Per-topic partition batches in a `ProduceRequest`.
+- `pub struct ProduceRequest { pub transactionalId: Option[String] pub acks: I16 pub timeoutMs: I32 pub topicData: List[ProduceTopicData] }` — Request payload for `Produce` (v3–v7).
+- `pub struct ProducePartitionResult { pub index: I32 pub errorCode: KafkaErrorCode pub baseOffset: I64 pub logAppendTimeMs: I64 pub logStartOffset: I64 }` — Per-partition result in a `ProduceResponse`.
+- `pub struct ProduceTopicResult { pub name: String pub partitions: List[ProducePartitionResult] }` — Per-topic results in a `ProduceResponse`.
+- `pub struct ProduceResponse { pub correlationId: I32 pub responses: List[ProduceTopicResult] pub throttleTimeMs: I32 }` — Decoded `Produce` response (v3–v7).
+- `pub fun EncodeProduceRequest(apiVersion: I16, correlationId: I32, clientId: Option[String], req: ProduceRequest) -> Result[List[U8],String]`
+- `pub fun EncodeProduceRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: Option[String], req: ProduceRequest, maxFrameBytes: I64) -> Result[List[U8],KafkaError]`
+- `pub fun DecodeProduceResponse(apiVersion: I16, payload: List[U8]) -> Result[ProduceResponse,String]`
+- `pub fun DecodeProduceResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> Result[ProduceResponse,KafkaError]`
+- `pub struct FetchPartitionRequest { pub partition: I32 pub currentLeaderEpoch: I32 pub fetchOffset: I64 pub logStartOffset: I64 pub partitionMaxBytes: I32 }` — Partition fetch descriptor in a `FetchRequest`.
+- `pub fun FetchPartitionRequest.New(partition: I32, fetchOffset: I64, partitionMaxBytes: I32) -> FetchPartitionRequest` — Constructs a `FetchPartitionRequest` for `partition` starting at `fetchOffset`.
+- `pub struct FetchTopicRequest { pub topic: String pub partitions: List[FetchPartitionRequest] }` — Per-topic partitions in a `FetchRequest`.
+- `pub struct FetchRequest { pub replicaId: I32 pub maxWaitMs: I32 pub minBytes: I32 pub maxBytes: I32 pub isolationLevel: I8 pub sessionId: I32 pub sessionEpoch: I32 pub topics: List[FetchTopicRequest] pub rackId: String }` — Request payload for `Fetch` (v4–v11).
+- `pub fun FetchRequest.Single(topic: String, partition: I32, fetchOffset: I64, maxWaitMs: I32, minBytes: I32, maxBytes: I32) -> FetchRequest` — Builds a standard consumer `FetchRequest` for a single topic-partition.
+- `pub struct AbortedTransaction { pub producerId: I64 pub firstOffset: I64 }` — Aborted transaction marker returned in `FetchPartitionResult` (v4+).
+- `pub struct FetchPartitionResult { pub partitionIndex: I32 pub errorCode: KafkaErrorCode pub highWatermark: I64 pub lastStableOffset: I64 pub logStartOffset: I64 pub abortedTransactions: List[AbortedTransaction] pub preferredReadReplica: I32 pub rawRecords: List[U8] pub batches: List[RecordBatch] pub records: List[Record] }` — Per-partition decoded result in a `FetchResponse`.
+- `pub struct FetchTopicResult { pub topic: String pub partitions: List[FetchPartitionResult] }` — Per-topic results in a `FetchResponse`.
+- `pub struct FetchResponse { pub correlationId: I32 pub throttleTimeMs: I32 pub errorCode: KafkaErrorCode pub sessionId: I32 pub responses: List[FetchTopicResult] }` — Decoded `Fetch` response (v4–v11).
+- `pub fun ParseBrokerAddr(addr: String) -> Result[AnonPos(String,I64),KafkaError]` — Parses `"host:port"`, `"host"`, or `"kafka://host:port"` into `.(host, port)`.
+- `pub struct ProduceItem { pub topic: String pub partition: I32 pub records: List[Record] }`
+- `pub fun ProduceItem.New(topic: String, partition: I32, records: List[Record]) -> ProduceItem` — A single topic/partition record batch for pipelined produce requests.
+- `pub struct KafkaClient { pub config: KafkaConfig /* private fields */ }`
+- `pub fun KafkaClient.Connect(addr: String) -> Result[KafkaClient,KafkaError]` — Stateful TCP/TLS client for the Apache Kafka binary wire protocol.
+- `pub fun KafkaClient.ConnectConfig(config: KafkaConfig) -> Result[KafkaClient,KafkaError]` — Connects to a Kafka broker using an explicit `KafkaConfig`.
+- `pub fun KafkaClient.FromStream(stream: net.TcpStream, config: KafkaConfig) -> KafkaClient` — Wraps an already-connected `std.net.TcpStream` in a `KafkaClient` (plaintext).
+- `pub fun KafkaClient.FromTransport(transport: Transport, config: KafkaConfig) -> KafkaClient` — Wraps an already-established `Transport` (plaintext or TLS 1.3) in a `KafkaClient`.
+- `pub fun KafkaClient.IsClosed(self) -> Bool` — Returns `true` if this client has been closed.
+- `pub fun KafkaClient.Close(var self)` — Closes the underlying transport (plaintext TCP or TLS 1.3, idempotent).
+- `pub fun KafkaClient.RoundTripPipeline(var self, frames: List[List[U8]], expectedCorrelationIds: List[I32]) -> Result[List[List[U8]],KafkaError]` — Pipelines multiple framed Kafka requests on the same TCP connection (sending all frames
+- `pub fun KafkaClient.ApiVersions(var self) -> Result[ApiVersionsResponse,KafkaError]` — Queries broker-supported API versions (`ApiVersions` v3 with automatic v0 fallback).
+- `pub fun KafkaClient.Metadata(var self, topics: Option[List[String]]) -> Result[MetadataResponse,KafkaError]` — Fetches cluster and topic metadata using `Metadata` v4 (`topics = .None` fetches all topics).
+- `pub fun KafkaClient.MetadataVersion(var self, apiVersion: I16, topics: Option[List[String]], allowAutoTopicCreation: Bool) -> Result[MetadataResponse,KafkaError]` — Fetches cluster and topic metadata using an explicit `Metadata` API version (`1`, `4`, or `9`).
+- `pub fun KafkaClient.CreateTopic(var self, name: String, numPartitions: I32, replicationFactor: I16) -> Result[CreateTopicResult,KafkaError]` — Creates a topic using `CreateTopics` v3.
+- `pub fun KafkaClient.DeleteTopic(var self, name: String) -> Result[DeleteTopicResult,KafkaError]` — Deletes a topic using `DeleteTopics` v3.
+- `pub fun KafkaClient.ListOffsets(var self, topic: String, partition: I32, timestamp: I64) -> Result[ListOffsetPartitionResult,KafkaError]` — Queries partition offsets using `ListOffsets` v2 (`OFFSET_EARLIEST = -2`, `OFFSET_LATEST = -1`, or Unix ms timestamp).
+- `pub fun KafkaClient.EarliestOffset(var self, topic: String, partition: I32) -> Result[I64,KafkaError]` — Returns the earliest available offset for `(topic, partition)`.
+- `pub fun KafkaClient.LatestOffset(var self, topic: String, partition: I32) -> Result[I64,KafkaError]` — Returns the latest (log-end) offset for `(topic, partition)`.
+- `pub fun KafkaClient.Produce(var self, topic: String, partition: I32, key: Option[List[U8]], value: Option[List[U8]], headers: List[RecordHeader]) -> Result[ProducePartitionResult,KafkaError]` — Produces a single record to `(topic, partition)` using `Produce` v5 and RecordBatch v2.
+- `pub const API_PRODUCE: I16`
+- `pub const API_FETCH: I16`
+- `pub const API_LIST_OFFSETS: I16`
+- `pub const API_METADATA: I16`
+- `pub const API_OFFSET_COMMIT: I16`
+- `pub const API_OFFSET_FETCH: I16`
+- `pub const API_FIND_COORDINATOR: I16`
+- `pub const API_API_VERSIONS: I16`
+- `pub const API_CREATE_TOPICS: I16`
+- `pub const API_DELETE_TOPICS: I16`
+- `pub const OFFSET_EARLIEST: I64` — Special `ListOffsets` timestamp requesting the earliest available offset.
+- `pub const OFFSET_LATEST: I64` — Special `ListOffsets` timestamp requesting the latest (log-end) offset.
+- `pub const ACKS_NONE: I16` — Required acks values for `Produce`.
+- `pub const ACKS_LEADER: I16` — Required acks values for `Produce`.
+- `pub const ACKS_ALL: I16` — Required acks values for `Produce`.
+- `pub const ISOLATION_READ_UNCOMMITTED: I8` — Isolation levels for `Fetch` and `ListOffsets`.
+- `pub const ISOLATION_READ_COMMITTED: I8` — Isolation levels for `Fetch` and `ListOffsets`.
+- `pub const COORDINATOR_TYPE_GROUP: I8` — Coordinator types for `FindCoordinator`.
+- `pub const COORDINATOR_TYPE_TRANSACTION: I8` — Coordinator types for `FindCoordinator`.
+- `pub fun RequestHeaderVersion(apiKey: I16, apiVersion: I16) -> I16` — Returns the Kafka `RequestHeader` version (`1` or `2`) for the given API key & version.
+- `pub fun ResponseHeaderVersion(apiKey: I16, apiVersion: I16) -> I16` — Returns the Kafka `ResponseHeader` version (`0` or `1`) for the given API key & version.
+- `pub struct ApiVersionsRequest { pub clientSoftwareName: String pub clientSoftwareVersion: String }` — Request payload for `ApiVersions` (v0–v3).
+- `pub fun ApiVersionsRequest.Default() -> ApiVersionsRequest` — Creates a default `ApiVersionsRequest` identifying this client as `lin-kafka/0.1.0`.
+- `pub struct ApiVersionRange { pub apiKey: I16 pub minVersion: I16 pub maxVersion: I16 }` — Single API key version range reported by a Kafka broker.
+- `pub struct ApiVersionsResponse { pub correlationId: I32 pub errorCode: KafkaErrorCode pub apiKeys: List[ApiVersionRange] pub throttleTimeMs: I32 }` — Decoded `ApiVersions` response (v0–v3).
+- `pub fun ApiVersionsResponse.FindApi(self, apiKey: I16) -> Option[ApiVersionRange]` — Looks up the broker's supported version range for `apiKey`, if advertised.
+- `pub fun ApiVersionsResponse.Negotiate(self, apiKey: I16, clientMin: I16, clientMax: I16) -> Option[I16]` — Chooses the highest mutually supported API version within `[clientMin, clientMax]`.
+- `pub fun EncodeApiVersionsRequest(apiVersion: I16, correlationId: I32, clientId: Option[String], req: ApiVersionsRequest) -> Result[List[U8],String]`
+- `pub fun EncodeApiVersionsRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: Option[String], req: ApiVersionsRequest, maxFrameBytes: I64) -> Result[List[U8],KafkaError]`
+- `pub fun DecodeApiVersionsResponse(apiVersion: I16, payload: List[U8]) -> Result[ApiVersionsResponse,String]`
+- `pub fun DecodeApiVersionsResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> Result[ApiVersionsResponse,KafkaError]`
+- `pub struct MetadataRequest { pub topics: Option[List[String]] pub allowAutoTopicCreation: Bool pub includeClusterAuthorizedOperations: Bool pub includeTopicAuthorizedOperations: Bool }` — Request payload for `Metadata` (v1, v4, or v9).
+- `pub fun MetadataRequest.New(topics: Option[List[String]], allowAutoTopicCreation: Bool) -> MetadataRequest` — Creates a `MetadataRequest` for the specified `topics` (`.None` for all topics).
+- `pub struct BrokerMetadata { pub nodeId: I32 pub host: String pub port: I32 pub rack: Option[String] }` — Broker node descriptor in a `MetadataResponse`.
+- `pub struct PartitionMetadata { pub errorCode: KafkaErrorCode pub partitionIndex: I32 pub leaderId: I32 pub leaderEpoch: I32 pub replicaNodes: List[I32] pub isrNodes: List[I32] pub offlineReplicas: List[I32] }` — Partition leadership and replica state in a `MetadataResponse`.
+- `pub struct TopicMetadata { pub errorCode: KafkaErrorCode pub name: String pub isInternal: Bool pub partitions: List[PartitionMetadata] pub topicAuthorizedOperations: I32 }` — Topic descriptor in a `MetadataResponse`.
+- `pub struct MetadataResponse { pub correlationId: I32 pub throttleTimeMs: I32 pub brokers: List[BrokerMetadata] pub clusterId: Option[String] pub controllerId: I32 pub topics: List[TopicMetadata] pub clusterAuthorizedOperations: I32 }` — Decoded `Metadata` response (v1, v4, or v9).
+- `pub fun MetadataResponse.FindTopic(self, name: String) -> Option[TopicMetadata]` — Looks up topic metadata by name.
+- `pub fun MetadataResponse.FindBroker(self, nodeId: I32) -> Option[BrokerMetadata]` — Looks up broker metadata by `nodeId`.
+- `pub fun EncodeMetadataRequest(apiVersion: I16, correlationId: I32, clientId: Option[String], req: MetadataRequest) -> Result[List[U8],String]`
+- `pub fun EncodeMetadataRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: Option[String], req: MetadataRequest, maxFrameBytes: I64) -> Result[List[U8],KafkaError]`
+- `pub fun DecodeMetadataResponse(apiVersion: I16, payload: List[U8]) -> Result[MetadataResponse,String]`
+- `pub fun DecodeMetadataResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> Result[MetadataResponse,KafkaError]`
+- `pub const RECORD_BATCH_MAGIC_V2: I8` — RecordBatch format magic byte for Kafka v2 (0.11+).
+- `pub const RECORD_BATCH_HEADER_SIZE: I64` — Minimum wire header size for a RecordBatch v2 (`12 + 49 = 61` bytes).
+- `pub const COMPRESSION_NONE: I16` — Compression attribute mask (lower 3 bits of `RecordBatch.attributes`).
+- `pub const COMPRESSION_GZIP: I16` — Compression attribute mask (lower 3 bits of `RecordBatch.attributes`).
+- `pub const COMPRESSION_SNAPPY: I16` — Compression attribute mask (lower 3 bits of `RecordBatch.attributes`).
+- `pub const COMPRESSION_LZ4: I16` — Compression attribute mask (lower 3 bits of `RecordBatch.attributes`).
+- `pub const COMPRESSION_ZSTD: I16`
+- `pub struct RecordHeader { pub key: String pub value: Option[List[U8]] }` — A single key/value header attached to a Kafka RecordBatch v2 `Record`.
+- `pub fun RecordHeader.New(key: String, value: Option[List[U8]]) -> RecordHeader` — Creates a `RecordHeader` with a raw byte value.
+- `pub fun RecordHeader.FromString(key: String, value: String) -> RecordHeader` — Creates a `RecordHeader` with a UTF-8 string value.
+- `pub fun RecordHeader.ValueString(self) -> Option[String]` — Decodes the header value as a UTF-8 string, or returns `.None` if null.
+- `pub struct Record { pub offset: I64 pub timestamp: I64 pub attributes: I8 pub key: Option[List[U8]] pub value: Option[List[U8]] pub headers: List[RecordHeader] }` — A single key/value header attached to a Kafka RecordBatch v2 `Record`.
+- `pub fun Record.New(key: Option[List[U8]], value: Option[List[U8]], headers: List[RecordHeader]) -> Record` — Creates a `Record` from optional raw byte slices and headers.
+- `pub fun Record.FromStrings(key: String, value: String) -> Record` — Creates a `Record` from UTF-8 strings (empty key string produces a non-null empty key;
+- `pub fun Record.FromValueString(value: String) -> Record` — Creates a `Record` with a null key and UTF-8 string value.
+- `pub fun Record.WithTimestamp(self, timestampMs: I64) -> Record` — Returns a copy of this record with an explicit Unix millisecond `timestamp`.
+- `pub fun Record.WithOffset(self, offset: I64) -> Record` — Returns a copy of this record with an explicit `offset`.
+- `pub fun Record.WithHeader(self, key: String, value: String) -> Record` — Returns a copy of this record with an additional header appended.
+- `pub fun Record.KeyString(self) -> Option[String]` — Returns the key bytes decoded as UTF-8, or `.None` if the key is null.
+- `pub fun Record.ValueString(self) -> Option[String]` — Returns the value bytes decoded as UTF-8, or `.None` if the value is null.
+- `pub struct RecordBatch { pub baseOffset: I64 pub partitionLeaderEpoch: I32 pub magic: I8 pub crc: U32 pub attributes: I16 pub lastOffsetDelta: I32 pub baseTimestamp: I64 pub maxTimestamp: I64 pub producerId: I64 pub producerEpoch: I16 pub baseSequence: I32 pub records: List[Record] }` — Apache Kafka RecordBatch v2 container (`magic = 2`).
+- `pub fun RecordBatch.FromRecords(records: List[Record], defaultTimestampMs: I64) -> RecordBatch` — Builds a RecordBatch v2 ready for producing from a list of `records`
+- `pub fun RecordBatch.CompressionType(self) -> I16` — Returns the 3-bit compression codec identifier (`0 = none`, `1 = gzip`, `2 = snappy`, `3 = lz4`, `4 = zstd`).
+- `pub fun RecordBatch.IsControlBatch(self) -> Bool` — Returns `true` if this batch is marked as a transactional control batch (bit 5).
+- `pub fun RecordBatch.EncodeInto(self, var w: WireWriter)` — Encodes this `RecordBatch` directly into `w` in a single buffer pass (no per-record temporary buffers),
+- `pub fun RecordBatch.Encode(self) -> List[U8]` — Encodes this `RecordBatch` into canonical Kafka RecordBatch v2 wire bytes,
+- `pub fun DecodeRecordBatchAt(buf: List[U8], start: I64) -> Result[AnonPos(RecordBatch,I64),String]` — Decodes a single RecordBatch v2 starting at `buf[start..]`.
+- `pub fun DecodeRecordBatchAtWithMaxFrameBytes(buf: List[U8], start: I64, maxFrameBytes: I64) -> Result[AnonPos(RecordBatch,I64),String]` — Limit-aware variant of `DecodeRecordBatchAt`: accepts buffers/batches up to
+- `pub fun DecodeRecordBatch(buf: List[U8]) -> Result[RecordBatch,String]` — Decodes a single complete RecordBatch v2 from `buf`.
+- `pub fun DecodeRecordBatchWithMaxFrameBytes(buf: List[U8], maxFrameBytes: I64) -> Result[RecordBatch,String]` — Limit-aware variant of `DecodeRecordBatch`.
+- `pub fun DecodeRecordBatchAtWithError(buf: List[U8], start: I64) -> Result[AnonPos(RecordBatch,I64),KafkaError]` — Structured-error variant of `DecodeRecordBatchAt` preserving `KafkaErrorCode.CorruptMessage`.
+- `pub fun DecodeRecordBatchWithError(buf: List[U8]) -> Result[RecordBatch,KafkaError]` — Structured-error variant of `DecodeRecordBatch` preserving `KafkaErrorCode.CorruptMessage`.
+- `pub fun DecodeRecordBatches(buf: List[U8]) -> Result[List[RecordBatch],String]` — Decodes all consecutive complete RecordBatch v2 batches from a Fetch response's
+- `pub fun DecodeRecordBatchesWithMaxFrameBytes(buf: List[U8], maxFrameBytes: I64) -> Result[List[RecordBatch],String]` — Limit-aware variant of `DecodeRecordBatches`: validates the buffer and each
+- `pub fun DecodeRecordBatchesWithError(buf: List[U8]) -> Result[List[RecordBatch],KafkaError]` — Structured-error variant of `DecodeRecordBatches` preserving `KafkaErrorCode.CorruptMessage`.
+- `pub fun EncodeFetchRequest(apiVersion: I16, correlationId: I32, clientId: Option[String], req: FetchRequest) -> Result[List[U8],String]`
+- `pub fun EncodeFetchRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: Option[String], req: FetchRequest, maxFrameBytes: I64) -> Result[List[U8],KafkaError]`
+- `pub fun ForEachFetchRecord(part: FetchPartitionResult, cb: Func(Record)->Unit)` — Streams all non-control records from `part.batches` without allocating a flattened `List[Record]`.
+- `pub fun DecodeFetchResponse(apiVersion: I16, payload: List[U8]) -> Result[FetchResponse,String]` — Decodes a `Fetch` response (v4–v11) from unframed payload bytes, including
+- `pub fun DecodeFetchResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> Result[FetchResponse,KafkaError]` — Limit-aware variant of `DecodeFetchResponse`.
+- `pub fun DecodeFetchResponseBatches(apiVersion: I16, payload: List[U8]) -> Result[FetchResponse,String]` — Decodes a `Fetch` response (v4–v11) into `batches` only, skipping the flat `records`
+- `pub fun DecodeFetchResponseBatchesWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> Result[FetchResponse,KafkaError]` — Limit-aware variant of `DecodeFetchResponseBatches`.
+- `pub struct ListOffsetPartitionRequest { pub partitionIndex: I32 pub currentLeaderEpoch: I32 pub timestamp: I64 }` — Partition timestamp query in a `ListOffsetsRequest`.
+- `pub struct ListOffsetTopicRequest { pub name: String pub partitions: List[ListOffsetPartitionRequest] }` — Per-topic queries in a `ListOffsetsRequest`.
+- `pub struct ListOffsetsRequest { pub replicaId: I32 pub isolationLevel: I8 pub topics: List[ListOffsetTopicRequest] }` — Request payload for `ListOffsets` (v1–v5).
+- `pub struct ListOffsetPartitionResult { pub partitionIndex: I32 pub errorCode: KafkaErrorCode pub timestamp: I64 pub offset: I64 pub leaderEpoch: I32 }` — Per-partition offset lookup result in `ListOffsetsResponse`.
+- `pub struct ListOffsetTopicResult { pub name: String pub partitions: List[ListOffsetPartitionResult] }` — Per-topic results in `ListOffsetsResponse`.
+- `pub struct ListOffsetsResponse { pub correlationId: I32 pub throttleTimeMs: I32 pub topics: List[ListOffsetTopicResult] }` — Decoded `ListOffsets` response (v1–v5).
+- `pub fun EncodeListOffsetsRequest(apiVersion: I16, correlationId: I32, clientId: Option[String], req: ListOffsetsRequest) -> Result[List[U8],String]`
+- `pub fun EncodeListOffsetsRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: Option[String], req: ListOffsetsRequest, maxFrameBytes: I64) -> Result[List[U8],KafkaError]`
+- `pub fun DecodeListOffsetsResponse(apiVersion: I16, payload: List[U8]) -> Result[ListOffsetsResponse,String]`
+- `pub fun DecodeListOffsetsResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> Result[ListOffsetsResponse,KafkaError]`
+- `pub struct FindCoordinatorRequest { pub key: String pub keyType: I8 }` — Request payload for `FindCoordinator` (v0–v2).
+- `pub struct FindCoordinatorResponse { pub correlationId: I32 pub throttleTimeMs: I32 pub errorCode: KafkaErrorCode pub errorMessage: Option[String] pub nodeId: I32 pub host: String pub port: I32 }` — Decoded `FindCoordinator` response (v0–v2).
+- `pub fun EncodeFindCoordinatorRequest(apiVersion: I16, correlationId: I32, clientId: Option[String], req: FindCoordinatorRequest) -> Result[List[U8],String]`
+- `pub fun EncodeFindCoordinatorRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: Option[String], req: FindCoordinatorRequest, maxFrameBytes: I64) -> Result[List[U8],KafkaError]`
+- `pub fun DecodeFindCoordinatorResponse(apiVersion: I16, payload: List[U8]) -> Result[FindCoordinatorResponse,String]`
+- `pub fun DecodeFindCoordinatorResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> Result[FindCoordinatorResponse,KafkaError]`
+- `pub struct OffsetCommitPartitionRequest { pub partitionIndex: I32 pub committedOffset: I64 pub committedLeaderEpoch: I32 pub committedMetadata: Option[String] }` — Partition offset commit entry in `OffsetCommitRequest`.
+- `pub struct OffsetCommitTopicRequest { pub name: String pub partitions: List[OffsetCommitPartitionRequest] }` — Per-topic entries in `OffsetCommitRequest`.
+- `pub struct OffsetCommitRequest { pub groupId: String pub generationId: I32 pub memberId: String pub groupInstanceId: Option[String] pub retentionTimeMs: I64 pub topics: List[OffsetCommitTopicRequest] }` — Request payload for `OffsetCommit` (v2–v7).
+- `pub struct OffsetCommitPartitionResult { pub partitionIndex: I32 pub errorCode: KafkaErrorCode }` — Per-partition result in `OffsetCommitResponse`.
+- `pub struct OffsetCommitTopicResult { pub name: String pub partitions: List[OffsetCommitPartitionResult] }` — Per-topic results in `OffsetCommitResponse`.
+- `pub struct OffsetCommitResponse { pub correlationId: I32 pub throttleTimeMs: I32 pub topics: List[OffsetCommitTopicResult] }` — Decoded `OffsetCommit` response (v2–v7).
+- `pub enum Transport { Plain(net.TcpStream) Tls(tls.TlsStream) }` — Transport over an unencrypted TCP stream or a TLS 1.3 stream.
+- `pub fun TlsHandshake(tcp: net.TcpStream, serverName: String, rootCaPem: String, readTimeoutMs: I64, writeTimeoutMs: I64) -> Result[tls.TlsStream,String]` — Performs a TLS 1.3 client handshake over an existing TCP stream.
+- `pub fun Transport.IsTls(self) -> Bool` — Returns `true` when this transport carries a TLS 1.3 stream.
+- `pub fun Transport.ReadInto(var self, buf: List[U8], max: I64) -> Result[I64,io.IoError]` — Reads up to `max` bytes and appends them to `buf`.
+- `pub fun Transport.WriteAll(var self, data: Slice[U8]) -> Result[Unit,io.IoError]` — Writes all bytes of `data` (borrowed `Slice[U8]`) to the transport.
+- `pub fun Transport.WriteBytes(var self, data: List[U8]) -> Result[Unit,io.IoError]` — Zero-copy `io.WriteAll` send path for owned `List[U8]` frames (no copy on plain or TLS).
+- `pub fun Transport.SetReadTimeoutMs(var self, ms: I64)` — Updates the read timeout in milliseconds (`0` disables it).
+- `pub fun Transport.SetWriteTimeoutMs(var self, ms: I64)` — Updates the write timeout in milliseconds (`0` disables it).
+- `pub fun Transport.SetTimeoutMs(var self, readMs: I64, writeMs: I64)` — Updates both read and write timeouts in milliseconds.
+- `pub fun Transport.Close(var self)` — Closes the transport (idempotent for both plain TCP and TLS close_notify).
+- `pub fun Transport.Read(var self, buf: List[U8], max: I64) -> Result[I64,io.IoError]`
+- `pub fun Transport.Write(var self, data: Slice[U8]) -> Result[I64,io.IoError]`
+- `pub fun AppendStringBytes(dst: List[U8], s: String)` — Appends raw UTF-8 bytes of `s` directly into `dst` using bulk slice append.
+- `pub fun AppendBytesRange(dst: List[U8], src: List[U8], start: I64, end: I64)` — Appends `src[start..end]` directly into `dst` using bulk slice append.
+- `pub fun StringToBytes(s: String) -> List[U8]` — Converts a UTF-8 `String` into a `List[U8]` of its raw bytes.
+- `pub fun BytesToStringRange(bytes: List[U8], start: I64, end: I64) -> String` — Converts `bytes[start..end]` into a `String` containing the exact raw bytes.
+- `pub fun BytesToString(bytes: List[U8]) -> String` — Converts a `List[U8]` into a `String` containing the exact raw bytes.
+- `pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool` — Returns `true` if `a` and `b` have identical length and byte contents.
+- `pub fun SliceBytes(buf: List[U8], start: I64, end: I64) -> List[U8]` — Returns a newly allocated slice of `buf[start..end]`, clamped to bounds.
+- `pub fun Uvarint32Len(value: U32) -> I64` — Returns the encoded byte length of an unsigned 32-bit base-128 varint.
+- `pub fun Uvarint64Len(value: U64) -> I64` — Returns the encoded byte length of an unsigned 64-bit base-128 varint.
+- `pub fun VarintLen(value: I32) -> I64` — Returns the encoded byte length of a ZigZag-encoded signed 32-bit varint.
+- `pub fun VarlongLen(value: I64) -> I64` — Returns the encoded byte length of a ZigZag-encoded signed 64-bit varint.
+- `pub fun ZigZagEncode32(v: I32) -> U32` — ZigZag-encodes a signed 32-bit integer into an unsigned 32-bit integer.
+- `pub fun ZigZagDecode32(u: U32) -> I32` — ZigZag-decodes an unsigned 32-bit integer back into a signed 32-bit integer.
+- `pub fun ZigZagEncode64(v: I64) -> U64` — ZigZag-encodes a signed 64-bit integer into an unsigned 64-bit integer.
+- `pub fun ZigZagDecode64(u: U64) -> I64` — ZigZag-decodes an unsigned 64-bit integer back into a signed 64-bit integer.
+- `pub struct TaggedField { pub tag: U32 pub data: List[U8] }` — A single Kafka KIP-482 tagged field (`tag`, raw `data`).
+- `pub fun TaggedField.New(tag: U32, data: List[U8]) -> TaggedField` — Constructs a new `TaggedField`.
+- `pub struct WireWriter { pub buf: List[U8] }` — Big-endian binary encoder for Apache Kafka wire protocol frames.
+- `pub fun WireWriter.New() -> WireWriter` — Creates a new empty `WireWriter`.
+- `pub fun WireWriter.NewWithCapacity(cap: I64) -> WireWriter` — Creates a new `WireWriter` with preallocated byte capacity.
+- `pub fun WireWriter.NewFramed() -> WireWriter` — Creates a `WireWriter` with a 4-byte length-prefix placeholder reserved at offset 0.
+- `pub fun WireWriter.NewFramedWithCapacity(cap: I64) -> WireWriter` — Creates a framed `WireWriter` with preallocated byte capacity (including the 4-byte prefix).
+- `pub fun WireWriter.FinishFramed(var self) -> List[U8]` — Backfills the 4-byte big-endian frame length prefix reserved by `NewFramed()` and returns the buffer.
+- `pub fun WireWriter.Len(self) -> I64` — Returns the current number of bytes written.
+- `pub fun WireWriter.Bytes(self) -> List[U8]` — Returns the underlying encoded bytes.
+- `pub fun WireWriter.WriteU8(var self, v: U8)` — Appends a single raw byte.
+- `pub fun WireWriter.WriteBool(var self, v: Bool)` — Appends a Kafka `BOOLEAN` (`0` or `1`).
+- `pub fun WireWriter.WriteI8(var self, v: I8)` — Appends a Kafka `INT8`.
+- `pub fun WireWriter.WriteI16(var self, v: I16)` — Appends a big-endian Kafka `INT16`.
+- `pub fun WireWriter.WriteI32(var self, v: I32)` — Appends a big-endian Kafka `INT32`.
+- `pub fun WireWriter.WriteU32(var self, u: U32)` — Appends a big-endian Kafka `UINT32`.
+- `pub fun WireWriter.PutI32At(var self, off: I64, v: I32)` — Overwrites a big-endian `INT32` at an existing byte offset `off`.
+- `pub fun WireWriter.PutU32At(var self, off: I64, u: U32)` — Overwrites a big-endian `UINT32` at an existing byte offset `off`.
+- `pub fun WireWriter.WriteI64(var self, v: I64)` — Appends a big-endian Kafka `INT64`.
+- `pub fun WireWriter.WriteRawBytes(var self, src: List[U8])` — Appends raw bytes without any length prefix.
+- `pub fun WireWriter.WriteRawBytesRange(var self, src: List[U8], start: I64, end: I64)` — Appends `src[start..end]` without any length prefix.
+- `pub fun WireWriter.WriteRawString(var self, s: String)` — Appends raw UTF-8 string bytes without any length prefix.
+- `pub fun WireWriter.WriteUvarint32(var self, value: U32)` — Appends an unsigned 32-bit base-128 varint (`UNSIGNED_VARINT`).
+- `pub fun WireWriter.WriteUvarint64(var self, value: U64)` — Appends an unsigned 64-bit base-128 varint.
+- `pub fun WireWriter.WriteVarint(var self, value: I32)` — Appends a signed ZigZag-encoded 32-bit varint (`VARINT`).
+- `pub fun WireWriter.WriteVarlong(var self, value: I64)` — Appends a signed ZigZag-encoded 64-bit varint (`VARLONG`).
+- `pub fun WireWriter.WriteString(var self, s: String)` — Appends a non-nullable Kafka `STRING` (`INT16` length + UTF-8 bytes).
+- `pub fun WireWriter.WriteNullableString(var self, s: Option[String])` — Appends a Kafka `NULLABLE_STRING` (`INT16` `-1` for `.None`, else length + bytes).
+- `pub fun WireWriter.WriteCompactString(var self, s: String)` — Appends a KIP-482 `COMPACT_STRING` (`UVARINT(len + 1)` + UTF-8 bytes).
+- `pub fun WireWriter.WriteCompactNullableString(var self, s: Option[String])` — Appends a KIP-482 `COMPACT_NULLABLE_STRING` (`UVARINT(0)` for `.None`, else `UVARINT(len + 1)` + bytes).
+- `pub fun WireWriter.WriteBytes(var self, data: List[U8])` — Appends a non-nullable Kafka `BYTES` (`INT32` length + raw bytes).
+- `pub fun WireWriter.WriteNullableBytes(var self, data: Option[List[U8]])` — Appends a Kafka `NULLABLE_BYTES` (`INT32` `-1` for `.None`, else length + bytes).
+- `pub fun WireWriter.WriteCompactBytes(var self, data: List[U8])` — Appends a KIP-482 `COMPACT_BYTES` (`UVARINT(len + 1)` + raw bytes).
+- `pub fun WireWriter.WriteCompactNullableBytes(var self, data: Option[List[U8]])` — Appends a KIP-482 `COMPACT_NULLABLE_BYTES` (`UVARINT(0)` for `.None`, else `UVARINT(len + 1)` + bytes).
+- `pub fun WireWriter.WriteArrayLen(var self, len: I64)` — Appends a non-flexible array length (`INT32`). Pass `-1` for a null array.
+- `pub fun WireWriter.WriteCompactArrayLen(var self, len: I64)` — Appends a KIP-482 compact array length (`UVARINT(0)` for null `len < 0`, else `UVARINT(len + 1)`).
+- `pub fun WireWriter.WriteEmptyTaggedFields(var self)` — Appends an empty KIP-482 `TAG_BUFFER` (`0x00`).
+- `pub fun WireWriter.WriteTaggedFields(var self, fields: List[TaggedField])` — Appends a KIP-482 `TAG_BUFFER` containing `fields`.
+- `pub struct WireReader { pub pos: I64 /* private fields */ }` — Bounds-checked big-endian binary decoder for Apache Kafka wire protocol frames.
+- `pub fun WireReader.New(buf: List[U8]) -> WireReader` — Creates a `WireReader` over all bytes in `buf`.
+- `pub fun WireReader.FromRange(buf: List[U8], start: I64, end: I64) -> WireReader` — Creates a `WireReader` over `buf[start..end]`.
+- `pub fun WireReader.Remaining(self) -> I64` — Returns the number of unread bytes remaining.
+- `pub fun WireReader.ReadU8(var self) -> Result[U8,String]` — Reads a single raw byte (`U8`).
+- `pub fun WireReader.ReadBool(var self) -> Result[Bool,String]` — Reads a Kafka `BOOLEAN`.
+- `pub fun WireReader.ReadI8(var self) -> Result[I8,String]` — Reads a Kafka `INT8`.
+- `pub fun WireReader.ReadI16(var self) -> Result[I16,String]` — Reads a big-endian Kafka `INT16`.
+- `pub fun WireReader.ReadU32(var self) -> Result[U32,String]` — Reads a big-endian Kafka `UINT32`.
+- `pub fun WireReader.ReadI32(var self) -> Result[I32,String]` — Reads a big-endian Kafka `INT32`.
+- `pub fun WireReader.ReadI64(var self) -> Result[I64,String]` — Reads a big-endian Kafka `INT64`.
+- `pub fun WireReader.ReadRawBytes(var self, n: I64) -> Result[List[U8],String]` — Reads exactly `n` raw bytes.
+- `pub fun WireReader.ReadRawString(var self, n: I64) -> Result[String,String]` — Reads exactly `n` raw UTF-8 bytes as a `String`.
+- `pub fun WireReader.ReadUvarint32(var self) -> Result[U32,String]` — Reads an unsigned 32-bit base-128 varint (`UNSIGNED_VARINT`).
+- `pub fun WireReader.ReadUvarint64(var self) -> Result[U64,String]` — Reads an unsigned 64-bit base-128 varint.
+- `pub fun WireReader.ReadVarint(var self) -> Result[I32,String]` — Reads a signed ZigZag-encoded 32-bit varint (`VARINT`).
+- `pub fun WireReader.ReadVarlong(var self) -> Result[I64,String]` — Reads a signed ZigZag-encoded 64-bit varint (`VARLONG`).
+- `pub fun WireReader.ReadString(var self) -> Result[String,String]` — Reads a non-nullable Kafka `STRING` (`INT16` length + UTF-8 bytes).
+- `pub fun WireReader.ReadNullableString(var self) -> Result[Option[String],String]` — Reads a Kafka `NULLABLE_STRING` (`INT16` `-1` -> `.None`).
+- `pub fun WireReader.ReadCompactString(var self) -> Result[String,String]` — Reads a KIP-482 `COMPACT_STRING` (`UVARINT(len + 1)` + UTF-8 bytes).
+- `pub fun WireReader.ReadCompactNullableString(var self) -> Result[Option[String],String]` — Reads a KIP-482 `COMPACT_NULLABLE_STRING` (`UVARINT(0)` -> `.None`).
+- `pub fun WireReader.ReadBytes(var self) -> Result[List[U8],String]` — Reads a non-nullable Kafka `BYTES` (`INT32` length + raw bytes).
+- `pub fun WireReader.ReadNullableBytes(var self) -> Result[Option[List[U8]],String]` — Reads a Kafka `NULLABLE_BYTES` (`INT32` `-1` -> `.None`).
+- `pub fun WireReader.ReadCompactBytes(var self) -> Result[List[U8],String]` — Reads a KIP-482 `COMPACT_BYTES` (`UVARINT(len + 1)` + raw bytes).
+- `pub fun WireReader.ReadCompactNullableBytes(var self) -> Result[Option[List[U8]],String]` — Reads a KIP-482 `COMPACT_NULLABLE_BYTES` (`UVARINT(0)` -> `.None`).
+- `pub fun WireReader.ReadArrayLen(var self) -> Result[I64,String]` — Reads a non-flexible array length (`INT32`). Returns `-1` for a null array.
+- `pub fun WireReader.ReadCompactArrayLen(var self) -> Result[I64,String]` — Reads a KIP-482 compact array length (`UVARINT(0)` -> `-1` null, else `n - 1`).
+- `pub fun WireReader.ReadTaggedFields(var self) -> Result[List[TaggedField],String]` — Reads a KIP-482 `TAG_BUFFER` and returns all tagged fields.
+- `pub const DEFAULT_MAX_FRAME_BYTES: I64` — Default maximum Kafka frame/message payload size in bytes (100 MiB),
+- `pub fun ValidateKafkaFrameLength(frameLen: I64, maxBytes: I64) -> Result[Unit,String]` — Validates a Kafka frame payload length against `maxBytes` (`<= 0` falls back to
+- `pub fun ValidateKafkaMessageSize(payload: List[U8], maxBytes: I64) -> Result[Unit,String]` — Validates an unframed Kafka protocol message payload against `maxBytes` (`<= 0` falls back to
+- `pub fun FrameKafkaPacket(payload: List[U8]) -> List[U8]` — Wraps a Kafka request/response payload with its 4-byte big-endian size prefix.
+- `pub fun FrameKafkaPacketWithLimit(payload: List[U8], maxFrameBytes: I64) -> Result[List[U8],KafkaError]` — Frames `payload` with a 4-byte big-endian size prefix, rejecting payloads larger than
+- `pub fun FinishKafkaFrame(var w: WireWriter) -> Result[List[U8],String]` — Finalizes a framed `WireWriter` (`NewFramed()`) after checking the payload size against
+- `pub fun FinishKafkaFrameWithLimit(var w: WireWriter, maxFrameBytes: I64) -> Result[List[U8],String]` — Finalizes a framed `WireWriter` (`NewFramed()`) after checking the payload size against
+- `pub fun ValidateKafkaFramedPacket(frame: List[U8], maxBytes: I64) -> Result[Unit,String]` — Validates a complete length-prefixed Kafka frame before it is transmitted.
+- `pub fun UnframeKafkaPacket(buf: List[U8], off: I64) -> Result[Option[AnonPos(List[U8],I64)],String]` — Attempts to decode one length-prefixed Kafka frame starting at `buf[off..]`.
+- `pub fun UnframeKafkaPacketWithError(buf: List[U8], off: I64, maxFrameBytes: I64) -> Result[Option[AnonPos(List[U8],I64)],KafkaError]` — Structured-error variant of `UnframeKafkaPacket` accepting an explicit `maxFrameBytes`
+- `pub struct RequestHeader { pub apiKey: I16 pub apiVersion: I16 pub correlationId: I32 pub clientId: Option[String] pub taggedFields: List[TaggedField] }` — Kafka request header (`v1` for standard APIs, `v2` for KIP-482 flexible APIs).
+- `pub fun RequestHeader.New(apiKey: I16, apiVersion: I16, correlationId: I32, clientId: Option[String]) -> RequestHeader` — Constructs a `RequestHeader` with empty tagged fields.
+- `pub fun RequestHeader.EncodeTo(self, var w: WireWriter, headerVersion: I16)` — Encodes this header into `w` using header version `headerVersion` (`1` or `2`).
+- `pub fun RequestHeader.DecodeFrom(var r: WireReader, headerVersion: I16) -> Result[RequestHeader,String]` — Decodes a `RequestHeader` from `r` using header version `headerVersion` (`0`, `1`, or `2`).
+- `pub struct ResponseHeader { pub correlationId: I32 pub taggedFields: List[TaggedField] }` — Kafka response header (`v0` for standard APIs and `ApiVersions`, `v1` for flexible APIs).
+- `pub fun ResponseHeader.New(correlationId: I32) -> ResponseHeader` — Constructs a `ResponseHeader` with empty tagged fields.
+- `pub fun ResponseHeader.EncodeTo(self, var w: WireWriter, headerVersion: I16)` — Encodes this response header into `w` (`headerVersion`: `0` or `1`).
+- `pub fun ResponseHeader.DecodeFrom(var r: WireReader, headerVersion: I16) -> Result[ResponseHeader,String]` — Decodes a `ResponseHeader` from `r` (`headerVersion`: `0` or `1`).
+

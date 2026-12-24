@@ -1,0 +1,7 @@
+import kafka
+
+pub fun Main() -> I64 {
+	let cfg = kafka.KafkaConfig.New("127.0.0.1", 9092).WithClientId("demo")
+	Println("kafka=" + cfg.host + ":" + cfg.port.ToString())
+	0
+}
