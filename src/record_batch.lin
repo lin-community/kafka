@@ -549,11 +549,12 @@ fun DecodeRecordBatchAtInternal(
 	}
 
 	// Capacity hint is bounded by the minimum encoded record size (7 bytes) to
-	// avoid over-allocating on malformed/truncated record counts.
-	let recHint = if recordsCount * 7 <= br.Remaining() {
+	// avoid over-allocating on malformed/truncated record counts (overflow-safe division).
+	let remBytes = br.Remaining()
+	let recHint = if recordsCount <= remBytes / 7 {
 		recordsCount
 	} else {
-		br.Remaining() / 7
+		remBytes / 7
 	}
 	let records = List[Record].WithCapacity(if recHint > 0 { recHint } else { 0 })
 	var i: I64 = 0
@@ -592,7 +593,7 @@ fun DecodeRecordBatchAtInternal(
 			let empty: List[RecordHeader] = []
 			empty
 		} else {
-			let hdrHint = if hdrCount * 2 <= br.Remaining() {
+			let hdrHint = if hdrCount <= br.Remaining() / 2 {
 				hdrCount
 			} else {
 				br.Remaining() / 2

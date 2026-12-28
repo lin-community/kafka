@@ -4,6 +4,7 @@
 //!
 //! Zero OS or networking dependencies; compiles on all Lin targets.
 
+import core.mem
 import std.strings
 
 // --- Byte / String Conversion Utilities ---
@@ -60,14 +61,15 @@ pub fun BytesEqual(a: List[U8], b: List[U8]) -> Bool {
 	if n != b.Len() {
 		return false
 	}
-	var i: I64 = 0
-	for i < n {
-		if a[i] != b[i] {
-			return false
-		}
-		i += 1
+	if n == 0 {
+		return true
 	}
-	true
+	// SAFETY: both lists have length `n > 0` and are pinned for comparison.
+	fixed (a, b) {
+		unsafe {
+			mem.Equal(a.AsPtr() as *U8, b.AsPtr() as *U8, n)
+		}
+	}
 }
 
 /// Returns a newly allocated slice of `buf[start..end]`, clamped to bounds.
