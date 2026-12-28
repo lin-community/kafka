@@ -10,7 +10,9 @@ pub fun ParseBrokerAddr(addr: String) -> struct(String, I64) ! KafkaError {
 	if clean.StartsWith("kafka://") {
 		clean = clean.Slice(8, clean.Len())
 	}
-	if clean == "" { return .Err(KafkaError.Client("kafka: empty broker address")) }
+	if clean == "" {
+		return .Err(KafkaError.Client("kafka: empty broker address"))
+	}
 	// Bracketed IPv6 literal: "[::1]:9092" or "[::1]".
 	if clean.StartsWith("[") {
 		var closeIdx: I64 = -1
@@ -26,7 +28,9 @@ pub fun ParseBrokerAddr(addr: String) -> struct(String, I64) ! KafkaError {
 			return .Err(KafkaError.Client("kafka: malformed IPv6 broker address '" + addr + "'"))
 		}
 		let v6host = clean.Slice(1, closeIdx)
-		if closeIdx + 1 == clean.Len() { return .Ok(.(v6host, DEFAULT_KAFKA_PORT)) }
+		if closeIdx + 1 == clean.Len() {
+			return .Ok(.(v6host, DEFAULT_KAFKA_PORT))
+		}
 		if clean.ByteAt(closeIdx + 1) != b':' {
 			return .Err(KafkaError.Client("kafka: malformed broker address '" + addr + "'"))
 		}
@@ -45,8 +49,12 @@ pub fun ParseBrokerAddr(addr: String) -> struct(String, I64) ! KafkaError {
 		}
 		i += 1
 	}
-	if colonCount == 0 { return .Ok(.(clean, DEFAULT_KAFKA_PORT)) }
-	if colonCount > 1 { return .Ok(.(clean, DEFAULT_KAFKA_PORT)) }
+	if colonCount == 0 {
+		return .Ok(.(clean, DEFAULT_KAFKA_PORT))
+	}
+	if colonCount > 1 {
+		return .Ok(.(clean, DEFAULT_KAFKA_PORT))
+	}
 	let host = clean.Slice(0, colonIdx)
 	let portStr = clean.Slice(colonIdx + 1, clean.Len())
 	if host == "" {
@@ -58,7 +66,9 @@ pub fun ParseBrokerAddr(addr: String) -> struct(String, I64) ! KafkaError {
 
 fun SendAllKafka(var transport: Transport, bytes: List[U8]) -> Unit ! KafkaError {
 	let total = bytes.Len()
-	if total == 0 { return .Ok(.()) }
+	if total == 0 {
+		return .Ok(.())
+	}
 	match transport.WriteBytes(bytes) {
 		.Ok(_) => .Ok(.())
 		.Err(e) => .Err(KafkaError.Transport("kafka: tcp send failed: " + e.ToString()))
@@ -66,8 +76,16 @@ fun SendAllKafka(var transport: Transport, bytes: List[U8]) -> Unit ! KafkaError
 }
 
 fun DialTlsTransport(tcp: net.TcpStream, config: KafkaConfig) -> Transport ! KafkaError {
-	let verifyName = if config.serverName.Len() > 0 { config.serverName } else { config.host }
-	let writeTimeout = if config.writeTimeoutMs > 0 { config.writeTimeoutMs } else { config.readTimeoutMs }
+	let verifyName = if config.serverName.Len() > 0 {
+		config.serverName
+	} else {
+		config.host
+	}
+	let writeTimeout = if config.writeTimeoutMs > 0 {
+		config.writeTimeoutMs
+	} else {
+		config.readTimeoutMs
+	}
 	match TlsHandshake(tcp, verifyName, config.rootCaPem, config.readTimeoutMs, writeTimeout) {
 		.Ok(stream) => .Ok(Transport.Tls(stream))
 		.Err(e) => {
@@ -94,8 +112,12 @@ fun DialTransport(config: KafkaConfig) -> Transport ! KafkaError {
 	if ips.Len() == 0 {
 		return .Err(KafkaError.Client("kafka: failed to resolve host '" + config.host + "'"))
 	}
-	let connectTimeout = if config.connectTimeoutMs > 0 { config.connectTimeoutMs } else { DEFAULT_CONNECT_TIMEOUT_MS }
-	let connectOpts = net.ConnectOptions{
+	let connectTimeout = if config.connectTimeoutMs > 0 {
+		config.connectTimeoutMs
+	} else {
+		DEFAULT_CONNECT_TIMEOUT_MS
+	}
+	let connectOpts = net.ConnectConfig{
 		timeout: time.Duration.FromMillis(connectTimeout)
 		noDelay: true
 		keepAlive: false
@@ -121,11 +143,17 @@ fun DialTransport(config: KafkaConfig) -> Transport ! KafkaError {
 	if config.readTimeoutMs > 0 {
 		tcp.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
 	}
-	let writeTimeout = if config.writeTimeoutMs > 0 { config.writeTimeoutMs } else { config.readTimeoutMs }
+	let writeTimeout = if config.writeTimeoutMs > 0 {
+		config.writeTimeoutMs
+	} else {
+		config.readTimeoutMs
+	}
 	if writeTimeout > 0 {
 		tcp.SetWriteTimeout(time.Duration.FromMillis(writeTimeout))
 	}
-	if !config.tlsEnabled { return .Ok(Transport.Plain(tcp)) }
+	if !config.tlsEnabled {
+		return .Ok(Transport.Plain(tcp))
+	}
 	// TLS is explicitly requested: any handshake/verification failure must reject
 	// the connection instead of silently downgrading to plaintext.
 	DialTlsTransport(tcp, config)
@@ -250,7 +278,9 @@ def KafkaClient {
 	}
 
 	fun WriteFrame(var self, frame: List[U8]) -> Unit ! KafkaError {
-		if self.closed { return .Err(KafkaError.Transport("kafka: client is closed")) }
+		if self.closed {
+			return .Err(KafkaError.Transport("kafka: client is closed"))
+		}
 		try self.ValidateOutgoingFrame(frame)
 		if let .Err(e) = SendAllKafka(var self.transport, frame) {
 			self.Close()
@@ -260,7 +290,9 @@ def KafkaClient {
 	}
 
 	fun ReadFrame(var self) -> List[U8] ! KafkaError {
-		if self.closed { return .Err(KafkaError.Transport("kafka: client is closed")) }
+		if self.closed {
+			return .Err(KafkaError.Transport("kafka: client is closed"))
+		}
 		for {
 			let unframed = match UnframeKafkaPacketWithError(self.readBuf, self.readPos, self.config.EffectiveMaxFrameBytes()) {
 				.Ok(v) => v
@@ -302,14 +334,20 @@ def KafkaClient {
 		var r = WireReader.FromRange(payload, 0, 4)
 		let gotCid = try r.ReadI32()
 		if gotCid != expectedCorrelationId {
-			return .Err(KafkaError.Codec("kafka: correlation_id mismatch (expected " + (expectedCorrelationId as I64).ToString() + ", got " + (gotCid as I64).ToString() + ")"))
+			return .Err(KafkaError.Codec("kafka: correlation_id mismatch (expected " +
+				(expectedCorrelationId as I64).ToString() + ", got " + (gotCid as I64).ToString() +
+				")"))
 		}
 		.Ok(payload)
 	}
 
 	/// Pipelines multiple framed Kafka requests on the same TCP connection (sending all frames
 	/// before awaiting responses) and verifies each response's `correlationId` in order.
-	pub fun RoundTripPipeline(var self, frames: List[List[U8]], expectedCorrelationIds: List[I32]) -> List[List[U8]] ! KafkaError {
+	pub fun RoundTripPipeline(
+		var self,
+		frames: List[List[U8]],
+		expectedCorrelationIds: List[I32],
+	) -> List[List[U8]] ! KafkaError {
 		if frames.Len() != expectedCorrelationIds.Len() {
 			return .Err(KafkaError.Client("kafka: RoundTripPipeline frames and correlationIds length mismatch"))
 		}
@@ -335,7 +373,9 @@ def KafkaClient {
 			var r = WireReader.FromRange(payload, 0, 4)
 			let gotCid = try r.ReadI32()
 			if gotCid != expectedCorrelationIds[i] {
-				return .Err(KafkaError.Codec("kafka: pipelined correlation_id mismatch (expected " + (expectedCorrelationIds[i] as I64).ToString() + ", got " + (gotCid as I64).ToString() + ")"))
+				return .Err(KafkaError.Codec("kafka: pipelined correlation_id mismatch (expected " +
+					(expectedCorrelationIds[i] as I64).ToString() + ", got " +
+					(gotCid as I64).ToString() + ")"))
 			}
 			payloads.Push(payload)
 			i += 1
@@ -347,7 +387,13 @@ def KafkaClient {
 
 	pub fun ApiVersions(var self) -> ApiVersionsResponse ! KafkaError {
 		let cid = self.AllocCorrelationId()
-		let frame = match EncodeApiVersionsRequestWithMaxFrameBytes(3 as I16, cid, .Some(self.config.clientId), ApiVersionsRequest.Default(), self.config.EffectiveMaxFrameBytes()) {
+		let frame = match EncodeApiVersionsRequestWithMaxFrameBytes(
+			3 as I16,
+			cid,
+			.Some(self.config.clientId),
+			ApiVersionsRequest.Default(),
+			self.config.EffectiveMaxFrameBytes(),
+		) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
@@ -358,7 +404,13 @@ def KafkaClient {
 		}
 		if resp.errorCode == .UnsupportedVersion {
 			let cid2 = self.AllocCorrelationId()
-			let frame0 = match EncodeApiVersionsRequestWithMaxFrameBytes(0 as I16, cid2, .Some(self.config.clientId), ApiVersionsRequest.Default(), self.config.EffectiveMaxFrameBytes()) {
+			let frame0 = match EncodeApiVersionsRequestWithMaxFrameBytes(
+				0 as I16,
+				cid2,
+				.Some(self.config.clientId),
+				ApiVersionsRequest.Default(),
+				self.config.EffectiveMaxFrameBytes(),
+			) {
 				.Ok(f) => f
 				.Err(e) => return .Err(e)
 			}
@@ -386,10 +438,21 @@ def KafkaClient {
 
 	/// Fetches cluster and topic metadata using an explicit `Metadata` API version (`1`, `4`, or `9`).
 
-	pub fun MetadataVersion(var self, apiVersion: I16, topics: ?List[String], allowAutoTopicCreation: Bool) -> MetadataResponse ! KafkaError {
+	pub fun MetadataVersion(
+		var self,
+		apiVersion: I16,
+		topics: ?List[String],
+		allowAutoTopicCreation: Bool,
+	) -> MetadataResponse ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = MetadataRequest.New(topics, allowAutoTopicCreation)
-		let frame = match EncodeMetadataRequestWithMaxFrameBytes(apiVersion, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
+		let frame = match EncodeMetadataRequestWithMaxFrameBytes(
+			apiVersion,
+			cid,
+			.Some(self.config.clientId),
+			req,
+			self.config.EffectiveMaxFrameBytes(),
+		) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
@@ -402,14 +465,25 @@ def KafkaClient {
 
 	/// Creates a topic using `CreateTopics` v3.
 
-	pub fun CreateTopic(var self, name: String, numPartitions: I32, replicationFactor: I16) -> CreateTopicResult ! KafkaError {
+	pub fun CreateTopic(
+		var self,
+		name: String,
+		numPartitions: I32,
+		replicationFactor: I16,
+	) -> CreateTopicResult ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = CreateTopicsRequest{
 			topics: [CreatableTopic.New(name, numPartitions, replicationFactor)]
 			timeoutMs: self.config.produceTimeoutMs
 			validateOnly: false
 		}
-		let frame = match EncodeCreateTopicsRequestWithMaxFrameBytes(3 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
+		let frame = match EncodeCreateTopicsRequestWithMaxFrameBytes(
+			3 as I16,
+			cid,
+			.Some(self.config.clientId),
+			req,
+			self.config.EffectiveMaxFrameBytes(),
+		) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
@@ -437,7 +511,13 @@ def KafkaClient {
 	pub fun DeleteTopic(var self, name: String) -> DeleteTopicResult ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = DeleteTopicsRequest{ topicNames: [name]; timeoutMs: self.config.produceTimeoutMs }
-		let frame = match EncodeDeleteTopicsRequestWithMaxFrameBytes(3 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
+		let frame = match EncodeDeleteTopicsRequestWithMaxFrameBytes(
+			3 as I16,
+			cid,
+			.Some(self.config.clientId),
+			req,
+			self.config.EffectiveMaxFrameBytes(),
+		) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
@@ -458,21 +538,36 @@ def KafkaClient {
 
 	/// Queries partition offsets using `ListOffsets` v2 (`OFFSET_EARLIEST = -2`, `OFFSET_LATEST = -1`, or Unix ms timestamp).
 
-	pub fun ListOffsets(var self, topic: String, partition: I32, timestamp: I64) -> ListOffsetPartitionResult ! KafkaError {
+	pub fun ListOffsets(
+		var self,
+		topic: String,
+		partition: I32,
+		timestamp: I64,
+	) -> ListOffsetPartitionResult ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = ListOffsetsRequest{
 			replicaId: -1 as I32
 			isolationLevel: ISOLATION_READ_UNCOMMITTED
-			topics: [ListOffsetTopicRequest{
-				name: topic
-				partitions: [ListOffsetPartitionRequest{
-					partitionIndex: partition
-					currentLeaderEpoch: -1 as I32
-					timestamp: timestamp
-				}]
-			}]
+			topics: [
+				ListOffsetTopicRequest{
+					name: topic
+					partitions: [
+						ListOffsetPartitionRequest{
+							partitionIndex: partition
+							currentLeaderEpoch: -1 as I32
+							timestamp: timestamp
+						},
+					]
+				},
+			]
 		}
-		let frame = match EncodeListOffsetsRequestWithMaxFrameBytes(2 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
+		let frame = match EncodeListOffsetsRequestWithMaxFrameBytes(
+			2 as I16,
+			cid,
+			.Some(self.config.clientId),
+			req,
+			self.config.EffectiveMaxFrameBytes(),
+		) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
@@ -507,7 +602,14 @@ def KafkaClient {
 
 	/// Produces a single record to `(topic, partition)` using `Produce` v5 and RecordBatch v2.
 
-	pub fun Produce(var self, topic: String, partition: I32, key: ?List[U8], value: ?List[U8], headers: List[RecordHeader]) -> ProducePartitionResult ! KafkaError {
+	pub fun Produce(
+		var self,
+		topic: String,
+		partition: I32,
+		key: ?List[U8],
+		value: ?List[U8],
+		headers: List[RecordHeader],
+	) -> ProducePartitionResult ! KafkaError {
 		let rec = Record.New(key, value, headers)
 		self.ProduceBatch(topic, partition, [rec])
 	}

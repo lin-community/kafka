@@ -1,5 +1,11 @@
 /// Encodes a framed `Fetch` request (v4–v11).
-fun EncodeFetchRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: FetchRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
+fun EncodeFetchRequestInternal(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: FetchRequest,
+	maxFrameBytes: I64,
+) -> List[U8] ! KafkaError {
 	if apiVersion < 4 as I16 || apiVersion > 11 as I16 {
 		return .Err(KafkaError.Codec("kafka: unsupported Fetch version " + (apiVersion as I64).ToString() + " (supported: 4..11)"))
 	}
@@ -59,11 +65,22 @@ fun EncodeFetchRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?S
 	FinishKafkaFrameWithLimit(var w, maxFrameBytes)
 }
 
-pub fun EncodeFetchRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: FetchRequest) -> List[U8] ! KafkaError {
+pub fun EncodeFetchRequest(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: FetchRequest,
+) -> List[U8] ! KafkaError {
 	EncodeFetchRequestInternal(apiVersion, correlationId, clientId, req, DEFAULT_MAX_FRAME_BYTES)
 }
 
-pub fun EncodeFetchRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: ?String, req: FetchRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
+pub fun EncodeFetchRequestWithMaxFrameBytes(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: FetchRequest,
+	maxFrameBytes: I64,
+) -> List[U8] ! KafkaError {
 	EncodeFetchRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes)
 }
 
@@ -83,7 +100,12 @@ pub fun ForEachFetchRecord(part: FetchPartitionResult, cb: (Record) -> Unit) {
 	}
 }
 
-fun DecodeFetchResponseInternal(apiVersion: I16, payload: List[U8], flattenRecords: Bool, maxFrameBytes: I64) -> FetchResponse ! KafkaError {
+fun DecodeFetchResponseInternal(
+	apiVersion: I16,
+	payload: List[U8],
+	flattenRecords: Bool,
+	maxFrameBytes: I64,
+) -> FetchResponse ! KafkaError {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion < 4 as I16 || apiVersion > 11 as I16 {
 		return .Err(KafkaError.Codec("kafka: unsupported Fetch version " + (apiVersion as I64).ToString() + " (supported: 4..11)"))
@@ -205,7 +227,11 @@ pub fun DecodeFetchResponse(apiVersion: I16, payload: List[U8]) -> FetchResponse
 }
 
 /// Limit-aware variant of `DecodeFetchResponse`.
-pub fun DecodeFetchResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> FetchResponse ! KafkaError {
+pub fun DecodeFetchResponseWithMaxFrameBytes(
+	apiVersion: I16,
+	payload: List[U8],
+	maxFrameBytes: I64,
+) -> FetchResponse ! KafkaError {
 	DecodeFetchResponseInternal(apiVersion, payload, true, maxFrameBytes)
 }
 
@@ -216,7 +242,11 @@ pub fun DecodeFetchResponseBatches(apiVersion: I16, payload: List[U8]) -> FetchR
 }
 
 /// Limit-aware variant of `DecodeFetchResponseBatches`.
-pub fun DecodeFetchResponseBatchesWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> FetchResponse ! KafkaError {
+pub fun DecodeFetchResponseBatchesWithMaxFrameBytes(
+	apiVersion: I16,
+	payload: List[U8],
+	maxFrameBytes: I64,
+) -> FetchResponse ! KafkaError {
 	DecodeFetchResponseInternal(apiVersion, payload, false, maxFrameBytes)
 }
 
@@ -267,7 +297,13 @@ pub struct ListOffsetsResponse {
 }
 
 /// Encodes a framed `ListOffsets` request (v1–v5).
-fun EncodeListOffsetsRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: ListOffsetsRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
+fun EncodeListOffsetsRequestInternal(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: ListOffsetsRequest,
+	maxFrameBytes: I64,
+) -> List[U8] ! KafkaError {
 	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
 		return .Err(KafkaError.Codec("kafka: unsupported ListOffsets version " + (apiVersion as I64).ToString() + " (supported: 1..5)"))
 	}
@@ -309,16 +345,31 @@ fun EncodeListOffsetsRequestInternal(apiVersion: I16, correlationId: I32, client
 	FinishKafkaFrameWithLimit(var w, maxFrameBytes)
 }
 
-pub fun EncodeListOffsetsRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: ListOffsetsRequest) -> List[U8] ! KafkaError {
+pub fun EncodeListOffsetsRequest(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: ListOffsetsRequest,
+) -> List[U8] ! KafkaError {
 	EncodeListOffsetsRequestInternal(apiVersion, correlationId, clientId, req, DEFAULT_MAX_FRAME_BYTES)
 }
 
-pub fun EncodeListOffsetsRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: ?String, req: ListOffsetsRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
+pub fun EncodeListOffsetsRequestWithMaxFrameBytes(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: ListOffsetsRequest,
+	maxFrameBytes: I64,
+) -> List[U8] ! KafkaError {
 	EncodeListOffsetsRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes)
 }
 
 /// Decodes a `ListOffsets` response (v1–v5) from unframed payload bytes.
-fun DecodeListOffsetsResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> ListOffsetsResponse ! KafkaError {
+fun DecodeListOffsetsResponseInternal(
+	apiVersion: I16,
+	payload: List[U8],
+	maxFrameBytes: I64,
+) -> ListOffsetsResponse ! KafkaError {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion < 1 as I16 || apiVersion > 5 as I16 {
 		return .Err(KafkaError.Codec("kafka: unsupported ListOffsets version " + (apiVersion as I64).ToString() + " (supported: 1..5)"))
@@ -372,7 +423,11 @@ pub fun DecodeListOffsetsResponse(apiVersion: I16, payload: List[U8]) -> ListOff
 	DecodeListOffsetsResponseInternal(apiVersion, payload, DEFAULT_MAX_FRAME_BYTES)
 }
 
-pub fun DecodeListOffsetsResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> ListOffsetsResponse ! KafkaError {
+pub fun DecodeListOffsetsResponseWithMaxFrameBytes(
+	apiVersion: I16,
+	payload: List[U8],
+	maxFrameBytes: I64,
+) -> ListOffsetsResponse ! KafkaError {
 	DecodeListOffsetsResponseInternal(apiVersion, payload, maxFrameBytes)
 }
 
@@ -398,7 +453,13 @@ pub struct FindCoordinatorResponse {
 }
 
 /// Encodes a framed `FindCoordinator` request (v0–v2).
-fun EncodeFindCoordinatorRequestInternal(apiVersion: I16, correlationId: I32, clientId: ?String, req: FindCoordinatorRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
+fun EncodeFindCoordinatorRequestInternal(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: FindCoordinatorRequest,
+	maxFrameBytes: I64,
+) -> List[U8] ! KafkaError {
 	if apiVersion < 0 as I16 || apiVersion > 2 as I16 {
 		return .Err(KafkaError.Codec("kafka: unsupported FindCoordinator version " + (apiVersion as I64).ToString() + " (supported: 0..2)"))
 	}
@@ -413,16 +474,31 @@ fun EncodeFindCoordinatorRequestInternal(apiVersion: I16, correlationId: I32, cl
 	FinishKafkaFrameWithLimit(var w, maxFrameBytes)
 }
 
-pub fun EncodeFindCoordinatorRequest(apiVersion: I16, correlationId: I32, clientId: ?String, req: FindCoordinatorRequest) -> List[U8] ! KafkaError {
+pub fun EncodeFindCoordinatorRequest(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: FindCoordinatorRequest,
+) -> List[U8] ! KafkaError {
 	EncodeFindCoordinatorRequestInternal(apiVersion, correlationId, clientId, req, DEFAULT_MAX_FRAME_BYTES)
 }
 
-pub fun EncodeFindCoordinatorRequestWithMaxFrameBytes(apiVersion: I16, correlationId: I32, clientId: ?String, req: FindCoordinatorRequest, maxFrameBytes: I64) -> List[U8] ! KafkaError {
+pub fun EncodeFindCoordinatorRequestWithMaxFrameBytes(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: FindCoordinatorRequest,
+	maxFrameBytes: I64,
+) -> List[U8] ! KafkaError {
 	EncodeFindCoordinatorRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes)
 }
 
 /// Decodes a `FindCoordinator` response (v0–v2) from unframed payload bytes.
-fun DecodeFindCoordinatorResponseInternal(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> FindCoordinatorResponse ! KafkaError {
+fun DecodeFindCoordinatorResponseInternal(
+	apiVersion: I16,
+	payload: List[U8],
+	maxFrameBytes: I64,
+) -> FindCoordinatorResponse ! KafkaError {
 	try ValidateKafkaMessageSize(payload, maxFrameBytes)
 	if apiVersion < 0 as I16 || apiVersion > 2 as I16 {
 		return .Err(KafkaError.Codec("kafka: unsupported FindCoordinator version " + (apiVersion as I64).ToString() + " (supported: 0..2)"))
@@ -458,7 +534,11 @@ pub fun DecodeFindCoordinatorResponse(apiVersion: I16, payload: List[U8]) -> Fin
 	DecodeFindCoordinatorResponseInternal(apiVersion, payload, DEFAULT_MAX_FRAME_BYTES)
 }
 
-pub fun DecodeFindCoordinatorResponseWithMaxFrameBytes(apiVersion: I16, payload: List[U8], maxFrameBytes: I64) -> FindCoordinatorResponse ! KafkaError {
+pub fun DecodeFindCoordinatorResponseWithMaxFrameBytes(
+	apiVersion: I16,
+	payload: List[U8],
+	maxFrameBytes: I64,
+) -> FindCoordinatorResponse ! KafkaError {
 	DecodeFindCoordinatorResponseInternal(apiVersion, payload, maxFrameBytes)
 }
 

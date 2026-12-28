@@ -84,7 +84,9 @@ fun MockReadFrame(var transport: Transport, buf: List[U8]) -> ?List[U8] {
 			.Ok(.None) => {
 				match transport.ReadInto(buf, 16384) {
 					.Ok(got) => {
-						if got == 0 { return .None }
+						if got == 0 {
+							return .None
+						}
 					}
 					.Err(_) => return .None
 				}
@@ -100,8 +102,8 @@ fun MockBrokerServe(var transport: Transport, port: I64, rejectApiVersionsV3: Bo
 		transport.Close()
 	}
 	let buf: List[U8] = []
-	var topics: Map[String, MockPartitionLog] = [:]
-	var committed: Map[String, MockCommittedOffset] = [:]
+	let topics: Map[String, MockPartitionLog] = [:]
+	let committed: Map[String, MockCommittedOffset] = [:]
 
 	for {
 		let payload = match MockReadFrame(var transport, buf) {
@@ -477,7 +479,9 @@ fun MockBrokerServe(var transport: Transport, port: I64, rejectApiVersionsV3: Bo
 				ti += 1
 			}
 
-			if acks == ACKS_NONE { continue }
+			if acks == ACKS_NONE {
+				continue
+			}
 			w.WriteArrayLen(respTopicNames.Len())
 			var ri: I64 = 0
 			for ri < respTopicNames.Len() {
@@ -907,12 +911,21 @@ fun TestLoopbackKafkaClientFullLifecycle(t: ^testing.Test) {
 	}
 
 	// 4. Produce single & batch with keys and headers
-	match client.Produce("orders", 0 as I32, .Some(StringToBytes("k-0")), .Some(StringToBytes("first-msg")), [RecordHeader.FromString("trace", "t-0")]) {
+	match client.Produce(
+		"orders",
+		0 as I32,
+		.Some(StringToBytes("k-0")),
+		.Some(StringToBytes("first-msg")),
+		[RecordHeader.FromString("trace", "t-0")],
+	) {
 		.Ok(p) => t.Equal(p.baseOffset, 0)
 		.Err(e) => t.Fail("Produce failed: " + e.ToString())
 	}
 
-	let batchRecs: List[Record] = [Record.FromStrings("k-1", "second-msg").WithHeader("h", "v1"), Record.FromValueString("third-msg").WithHeader("h", "v2")]
+	let batchRecs: List[Record] = [
+		Record.FromStrings("k-1", "second-msg").WithHeader("h", "v1"),
+		Record.FromValueString("third-msg").WithHeader("h", "v2"),
+	]
 	match client.ProduceBatch("orders", 0 as I32, batchRecs) {
 		.Ok(p) => t.Equal(p.baseOffset, 1)
 		.Err(e) => t.Fail("ProduceBatch failed: " + e.ToString())
@@ -1149,7 +1162,9 @@ fun TestConfigTimeoutsAndPipelinedProduceFetchBatches(t: ^testing.Test) {
 		0
 	}
 
-	let liveCfg = KafkaConfig.New("127.0.0.1", port).WithReadTimeoutMs(5000).WithWriteTimeoutMs(5000)
+	let liveCfg = KafkaConfig.New("127.0.0.1", port)
+		.WithReadTimeoutMs(5000)
+		.WithWriteTimeoutMs(5000)
 	var client = match KafkaClient.ConnectConfig(liveCfg) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -1231,7 +1246,10 @@ fun TestClientMaxFrameBytesStructuredErrors(t: ^testing.Test) {
 		}
 		0
 	}
-	let outCfg = KafkaConfig.New("127.0.0.1", outPort).WithMaxFrameBytes(4).WithReadTimeoutMs(2000).WithWriteTimeoutMs(2000)
+	let outCfg = KafkaConfig.New("127.0.0.1", outPort)
+		.WithMaxFrameBytes(4)
+		.WithReadTimeoutMs(2000)
+		.WithWriteTimeoutMs(2000)
 	var outClient = match KafkaClient.ConnectConfig(outCfg) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -1285,7 +1303,10 @@ fun TestClientMaxFrameBytesStructuredErrors(t: ^testing.Test) {
 		}
 		0
 	}
-	let inCfg = KafkaConfig.New("127.0.0.1", inPort).WithMaxFrameBytes(64).WithReadTimeoutMs(2000).WithWriteTimeoutMs(2000)
+	let inCfg = KafkaConfig.New("127.0.0.1", inPort)
+		.WithMaxFrameBytes(64)
+		.WithReadTimeoutMs(2000)
+		.WithWriteTimeoutMs(2000)
 	var inClient = match KafkaClient.ConnectConfig(inCfg) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -1335,7 +1356,10 @@ fun TestLoopbackOutgoingFramePrefixValidation(t: ^testing.Test) {
 		}
 		got
 	}
-	let cfg = KafkaConfig.New("127.0.0.1", port).WithMaxFrameBytes(16).WithReadTimeoutMs(2000).WithWriteTimeoutMs(2000)
+	let cfg = KafkaConfig.New("127.0.0.1", port)
+		.WithMaxFrameBytes(16)
+		.WithReadTimeoutMs(2000)
+		.WithWriteTimeoutMs(2000)
 	var client = match KafkaClient.ConnectConfig(cfg) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -1359,7 +1383,10 @@ fun TestLoopbackOutgoingFramePrefixValidation(t: ^testing.Test) {
 			t.Assert(e.code == .CorruptMessage, "prefix mismatch must be CorruptMessage, got " + e.ToString())
 			t.Assert(e.ErrorCode() != .None, "prefix mismatch must expose structured error code")
 			t.Assert(e.message.Contains("outgoing"), "prefix mismatch error must mention outgoing frame: " + e.message)
-			t.Assert(e.message.Contains("does not match actual payload size"), "prefix mismatch error must explain mismatch: " + e.message)
+			t.Assert(
+				e.message.Contains("does not match actual payload size"),
+				"prefix mismatch error must explain mismatch: " + e.message,
+			)
 		}
 	}
 	client.Close()
@@ -1384,7 +1411,7 @@ fun TestLoopbackReadBufCompactionAndLargeFrames(t: ^testing.Test) {
 	let apiCount: I64 = 700
 	let srvTask = spawn {
 		if let .Ok(s) = listener.Accept() {
-			var st = s
+			let st = s
 			let all = List[U8].WithCapacity(responseCount * (apiCount * 7 + 32))
 			var ri: I64 = 0
 			for ri < responseCount {
@@ -1410,7 +1437,7 @@ fun TestLoopbackReadBufCompactionAndLargeFrames(t: ^testing.Test) {
 				transport.Close()
 				return 0
 			}
-			var transportTimeout = transport
+			let transportTimeout = transport
 			transportTimeout.SetReadTimeoutMs(3000)
 			let drain: List[U8] = []
 			for {
@@ -1431,7 +1458,10 @@ fun TestLoopbackReadBufCompactionAndLargeFrames(t: ^testing.Test) {
 		0
 	}
 
-	let cfg = KafkaConfig.New("127.0.0.1", port).WithReadTimeoutMs(5000).WithWriteTimeoutMs(5000).WithMaxFrameBytes(1024 * 1024)
+	let cfg = KafkaConfig.New("127.0.0.1", port)
+		.WithReadTimeoutMs(5000)
+		.WithWriteTimeoutMs(5000)
+		.WithMaxFrameBytes(1024 * 1024)
 	var client = match KafkaClient.ConnectConfig(cfg) {
 		.Ok(c) => c
 		.Err(e) => {
@@ -1539,7 +1569,10 @@ fun TestLiveKafkaIntegration(t: ^testing.Test) {
 	}
 
 	// 4. Produce single message with key & multiple headers + ProduceBatch
-	let hdrs0: List[RecordHeader] = [RecordHeader.FromString("trace-id", "tr-001"), RecordHeader.FromString("lang", "lin")]
+	let hdrs0: List[RecordHeader] = [
+		RecordHeader.FromString("trace-id", "tr-001"),
+		RecordHeader.FromString("lang", "lin"),
+	]
 	match client.Produce(topicName, 0 as I32, .Some(StringToBytes("key-0")), .Some(StringToBytes("hello-redpanda")), hdrs0) {
 		.Ok(p) => t.Equal(p.baseOffset, 0)
 		.Err(e) => {
@@ -1548,8 +1581,14 @@ fun TestLiveKafkaIntegration(t: ^testing.Test) {
 		}
 	}
 
-	let binPayload: List[U8] = [0x00 as U8, 0x01 as U8, 0x7F as U8, 0x80 as U8, 0xFE as U8, 0xFF as U8]
-	let batchRecs: List[Record] = [Record.FromStrings("key-1", "batch-msg-1").WithHeader("seq", "1"), Record.New(.None, .Some(binPayload), [RecordHeader.FromString("encoding", "raw")])]
+	let binPayload: List[U8] = [
+		0x00 as U8, 0x01 as U8, 0x7F as U8, 0x80 as U8, 0xFE as U8, 0xFF as U8,
+	]
+	let batchRecs: List[Record] = [
+		Record.FromStrings("key-1", "batch-msg-1")
+			.WithHeader("seq", "1"),
+		Record.New(.None, .Some(binPayload), [RecordHeader.FromString("encoding", "raw")]),
+	]
 	match client.ProduceBatch(topicName, 0 as I32, batchRecs) {
 		.Ok(p) => t.Equal(p.baseOffset, 1)
 		.Err(e) => {
@@ -1838,7 +1877,7 @@ fun TestClientIPv6LoopbackRoundTrip(t: ^testing.Test) {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestLoopbackTlsSelfSignedEd25519Handshake(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("self-signed config failed: " + e.ToString())
@@ -1862,7 +1901,7 @@ fun TestLoopbackTlsSelfSignedEd25519Handshake(t: ^testing.Test) {
 			.Ok(c) => c
 			.Err(_) => return false
 		}
-		var conn = match tls.TlsServer.AcceptTyped(tcp, srvCfg) {
+		let conn = match tls.TlsServer.AcceptTyped(tcp, srvCfg) {
 			.Ok(s) => s
 			.Err(_) => {
 				var c = tcp
@@ -1874,7 +1913,10 @@ fun TestLoopbackTlsSelfSignedEd25519Handshake(t: ^testing.Test) {
 		MockBrokerServe(var transport, port, false)
 		true
 	}
-	let cfg = KafkaConfig.New("127.0.0.1", port).WithReadTimeoutMs(5000).WithWriteTimeoutMs(5000).WithTls(certPem, "localhost")
+	let cfg = KafkaConfig.New("127.0.0.1", port)
+		.WithReadTimeoutMs(5000)
+		.WithWriteTimeoutMs(5000)
+		.WithTls(certPem, "localhost")
 	t.Assert(cfg.tlsEnabled, "WithTls must enable TLS")
 	var client = match KafkaClient.ConnectConfig(cfg) {
 		.Ok(c) => c
@@ -1902,7 +1944,13 @@ fun TestLoopbackTlsSelfSignedEd25519Handshake(t: ^testing.Test) {
 		}
 		.Err(e) => t.Fail("TLS Metadata failed: " + e.ToString())
 	}
-	match client.Produce("tls-orders", 0 as I32, .Some(StringToBytes("tls-k")), .Some(StringToBytes("tls-value")), [RecordHeader.FromString("trace", "tls-1")]) {
+	match client.Produce(
+		"tls-orders",
+		0 as I32,
+		.Some(StringToBytes("tls-k")),
+		.Some(StringToBytes("tls-value")),
+		[RecordHeader.FromString("trace", "tls-1")],
+	) {
 		.Ok(p) => t.Equal(p.baseOffset, 0)
 		.Err(e) => t.Fail("TLS Produce failed: " + e.ToString())
 	}
@@ -1965,7 +2013,10 @@ fun TestTlsRejectsWithConfig(t: ^testing.Test, srvCfg: tls.TlsServerConfig, cfg:
 		}
 		.Err(e) => {
 			t.Equal(e.code, .NetworkException)
-			t.Assert(e.message.Contains("tls handshake failed"), label + " expected TLS handshake failure detail, got: " + e.message)
+			t.Assert(
+				e.message.Contains("tls handshake failed"),
+				label + " expected TLS handshake failure detail, got: " + e.message,
+			)
 		}
 	}
 	t.Assert(srvTask.Join(), label + " server must observe failed TLS handshake (no plaintext downgrade)")
@@ -1975,7 +2026,7 @@ fun TestTlsRejectsWithConfig(t: ^testing.Test, srvCfg: tls.TlsServerConfig, cfg:
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestTlsRejectsBadCertAndHostnameMismatch(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("self-signed config failed: " + e.ToString())
@@ -2053,7 +2104,7 @@ fun BenchKafkaTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 			.Ok(c) => c
 			.Err(_) => return false
 		}
-		var tr = Transport.Plain(tcp)
+		let tr = Transport.Plain(tcp)
 		defer {
 			tr.Close()
 		}
@@ -2064,7 +2115,9 @@ fun BenchKafkaTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 				.Ok(got) => got
 				.Err(_) => return false
 			}
-			if n == 0 { return true }
+			if n == 0 {
+				return true
+			}
 			match tr.WriteBytes(echo) {
 				.Ok(_) => {}
 				.Err(_) => return false
@@ -2076,10 +2129,10 @@ fun BenchKafkaTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 		.Ok(c) => c
 		.Err(_) => panic "bench: connect failed"
 	}
-	var tr = Transport.Plain(clientTcp)
+	let tr = Transport.Plain(clientTcp)
 	let readBuf: List[U8] = List[U8].WithCapacity(2048)
 	b.SetBytes(2048)
-	b.Iter(() => {
+	b.Iter { =>
 		match tr.WriteBytes(payload) {
 			.Ok(_) => {}
 			.Err(_) => b.Keep(false)
@@ -2091,11 +2144,13 @@ fun BenchKafkaTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 				.Ok(v) => v
 				.Err(_) => 0
 			}
-			if n == 0 { break }
+			if n == 0 {
+				break
+			}
 			got += n
 		}
 		b.Keep(got)
-	})
+	}
 	tr.Close()
 	listener.Close()
 	_ = serverTask.Join()

@@ -61,7 +61,13 @@ fun MapTlsError(err: tls.TlsError) -> KafkaError {
 /// may supply a custom CA bundle (for private deployments or loopback tests);
 /// an empty value uses the system roots. Returns `.Err` on any handshake or
 /// verification failure — never downgrades to plaintext.
-pub fun TlsHandshake(tcp: net.TcpStream, serverName: String, rootCaPem: String, readTimeoutMs: I64, writeTimeoutMs: I64) -> tls.TlsStream ! KafkaError {
+pub fun TlsHandshake(
+	tcp: net.TcpStream,
+	serverName: String,
+	rootCaPem: String,
+	readTimeoutMs: I64,
+	writeTimeoutMs: I64,
+) -> tls.TlsStream ! KafkaError {
 	var cfg = tls.TlsClientConfig.Default()
 	cfg.insecureSkipVerify = false
 	cfg.serverName = serverName
@@ -101,7 +107,9 @@ def Transport {
 		if max < 0 {
 			return .Err(io.IoError.New(.InvalidInput, "kafka: negative read limit"))
 		}
-		if max == 0 { return .Ok(0) }
+		if max == 0 {
+			return .Ok(0)
+		}
 		match *self {
 			.Plain(s0) => {
 				var s = s0
@@ -115,7 +123,9 @@ def Transport {
 				*self = Transport.Tls(t)
 				match res {
 					.Ok(chunk) => {
-						if chunk.Len() == 0 { return .Ok(0) }
+						if chunk.Len() == 0 {
+							return .Ok(0)
+						}
 						buf.AppendSlice(chunk.AsSlice())
 						.Ok(chunk.Len())
 					}
@@ -131,7 +141,9 @@ def Transport {
 	/// copies into a list for `TlsStream.WriteAll`. Call `WriteBytes` for owned
 	/// `List[U8]` frames to use zero-copy `io.WriteAll` / TLS `WriteAll`.
 	pub fun WriteAll(var self, data: Slice[U8]) -> Unit ! io.IoError {
-		if data.Len() == 0 { return .Ok(.()) }
+		if data.Len() == 0 {
+			return .Ok(.())
+		}
 		match *self {
 			.Plain(s0) => {
 				var s = s0
@@ -171,7 +183,9 @@ def Transport {
 
 	/// Zero-copy `io.WriteAll` send path for owned `List[U8]` frames (no copy on plain or TLS).
 	pub fun WriteBytes(var self, data: List[U8]) -> Unit ! io.IoError {
-		if data.Len() == 0 { return .Ok(.()) }
+		if data.Len() == 0 {
+			return .Ok(.())
+		}
 		match *self {
 			.Plain(s0) => {
 				var s = s0

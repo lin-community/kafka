@@ -24,7 +24,8 @@ def WireReader {
 
 	fun Ensure(self, n: I64) -> Unit ! KafkaError {
 		if n < 0 || self.pos + n > self.end {
-			return .Err(KafkaError.Codec("kafka wire: unexpected end of buffer (need " + n.ToString() + " bytes, have " + self.Remaining().ToString() + ")"))
+			return .Err(KafkaError.Codec("kafka wire: unexpected end of buffer (need " + n.ToString() + " bytes, have " +
+				self.Remaining().ToString() + ")"))
 		}
 		.Ok(.())
 	}
@@ -59,7 +60,7 @@ def WireReader {
 		let b0 = self.buf[self.pos] as U32
 		let b1 = self.buf[self.pos + 1] as U32
 		self.pos += 2
-		.Ok((b0 << 8 | b1) as U16 as I16)
+		.Ok(((b0 << 8) | b1) as U16 as I16)
 	}
 
 	/// Reads a big-endian Kafka `UINT32`.
@@ -71,7 +72,7 @@ def WireReader {
 		let b2 = self.buf[self.pos + 2] as U32
 		let b3 = self.buf[self.pos + 3] as U32
 		self.pos += 4
-		.Ok(b0 << 24 | b1 << 16 | b2 << 8 | b3)
+		.Ok((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
 	}
 
 	/// Reads a big-endian Kafka `INT32`.
@@ -94,7 +95,7 @@ def WireReader {
 		let b6 = self.buf[self.pos + 6] as U64
 		let b7 = self.buf[self.pos + 7] as U64
 		self.pos += 8
-		let u = b0 << 56 | b1 << 48 | b2 << 40 | b3 << 32 | b4 << 24 | b5 << 16 | b6 << 8 | b7
+		let u = (b0 << 56) | (b1 << 48) | (b2 << 40) | (b3 << 32) | (b4 << 24) | (b5 << 16) | (b6 << 8) | b7
 		.Ok(u as I64)
 	}
 
@@ -120,7 +121,9 @@ def WireReader {
 		let start = self.pos
 		let limit = start + n
 		self.pos = limit
-		if n == 0 { return .Ok("") }
+		if n == 0 {
+			return .Ok("")
+		}
 		.Ok(String.FromBytes(self.buf[start..limit]))
 	}
 
@@ -134,13 +137,13 @@ def WireReader {
 		for pos < end {
 			let b = self.buf[pos]
 			pos += 1
-			if shift == 28 && b & 0xF0 as U8 != 0 as U8 {
+			if shift == 28 && (b & (0xF0 as U8)) != 0 as U8 {
 				self.pos = pos
 				return .Err(KafkaError.Codec("kafka wire: uvarint32 overflow"))
 			}
-			let low = (b & 0x7F as U8) as U32
-			result = result | low << shift as U32
-			if b & 0x80 as U8 == 0 as U8 {
+			let low = (b & (0x7F as U8)) as U32
+			result = result | (low << (shift as U32))
+			if (b & (0x80 as U8)) == 0 as U8 {
 				self.pos = pos
 				return .Ok(result)
 			}
@@ -164,13 +167,13 @@ def WireReader {
 		for pos < end {
 			let b = self.buf[pos]
 			pos += 1
-			if shift == 63 && b & 0xFE as U8 != 0 as U8 {
+			if shift == 63 && (b & (0xFE as U8)) != 0 as U8 {
 				self.pos = pos
 				return .Err(KafkaError.Codec("kafka wire: uvarint64 overflow"))
 			}
-			let low = (b & 0x7F as U8) as U64
-			result = result | low << shift as U64
-			if b & 0x80 as U8 == 0 as U8 {
+			let low = (b & (0x7F as U8)) as U64
+			result = result | (low << (shift as U64))
+			if (b & (0x80 as U8)) == 0 as U8 {
 				self.pos = pos
 				return .Ok(result)
 			}
@@ -193,7 +196,11 @@ def WireReader {
 				self.pos += 1
 				let u = b as U32
 				let mag = (u >> 1) as I32
-				return .Ok(if u & 1 as U32 == 0 as U32 { mag } else { -mag - 1 as I32 })
+				return .Ok(if (u & (1 as U32)) == 0 as U32 {
+					mag
+				} else {
+					-mag - 1 as I32
+				})
 			}
 		}
 		let u = try self.ReadUvarint32()
@@ -209,7 +216,11 @@ def WireReader {
 				self.pos += 1
 				let u = b as U64
 				let mag = (u >> 1) as I64
-				return .Ok(if u & 1 as U64 == 0 as U64 { mag } else { -mag - 1 as I64 })
+				return .Ok(if (u & (1 as U64)) == 0 as U64 {
+					mag
+				} else {
+					-mag - 1 as I64
+				})
 			}
 		}
 		let u = try self.ReadUvarint64()
@@ -230,7 +241,9 @@ def WireReader {
 
 	pub fun ReadNullableString(var self) -> ?String ! KafkaError {
 		let len = try self.ReadI16() as I64
-		if len < 0 { return .Ok(.None) }
+		if len < 0 {
+			return .Ok(.None)
+		}
 		let s = try self.ReadRawString(len)
 		.Ok(.Some(s))
 	}
@@ -249,7 +262,9 @@ def WireReader {
 
 	pub fun ReadCompactNullableString(var self) -> ?String ! KafkaError {
 		let rawLen = try self.ReadUvarint32()
-		if rawLen == 0 as U32 { return .Ok(.None) }
+		if rawLen == 0 as U32 {
+			return .Ok(.None)
+		}
 		let s = try self.ReadRawString(rawLen as I64 - 1)
 		.Ok(.Some(s))
 	}
@@ -268,7 +283,9 @@ def WireReader {
 
 	pub fun ReadNullableBytes(var self) -> ?List[U8] ! KafkaError {
 		let len = try self.ReadI32() as I64
-		if len < 0 { return .Ok(.None) }
+		if len < 0 {
+			return .Ok(.None)
+		}
 		let bs = try self.ReadRawBytes(len)
 		.Ok(.Some(bs))
 	}
@@ -287,7 +304,9 @@ def WireReader {
 
 	pub fun ReadCompactNullableBytes(var self) -> ?List[U8] ! KafkaError {
 		let rawLen = try self.ReadUvarint32()
-		if rawLen == 0 as U32 { return .Ok(.None) }
+		if rawLen == 0 as U32 {
+			return .Ok(.None)
+		}
 		let bs = try self.ReadRawBytes(rawLen as I64 - 1)
 		.Ok(.Some(bs))
 	}
@@ -303,7 +322,9 @@ def WireReader {
 
 	pub fun ReadCompactArrayLen(var self) -> I64 ! KafkaError {
 		let raw = try self.ReadUvarint32()
-		if raw == 0 as U32 { return .Ok(-1) }
+		if raw == 0 as U32 {
+			return .Ok(-1)
+		}
 		.Ok(raw as I64 - 1)
 	}
 
@@ -336,7 +357,11 @@ pub fun ValidateKafkaFrameLength(frameLen: I64, maxBytes: I64) -> Unit ! KafkaEr
 	if frameLen < 0 {
 		return .Err(KafkaError.Codec("kafka wire: negative frame size " + frameLen.ToString()))
 	}
-	let limit = if maxBytes <= 0 { DEFAULT_MAX_FRAME_BYTES } else { maxBytes }
+	let limit = if maxBytes <= 0 {
+		DEFAULT_MAX_FRAME_BYTES
+	} else {
+		maxBytes
+	}
 	if frameLen > limit {
 		return .Err(KafkaError.Limit("kafka wire: frame size " + frameLen.ToString() + " exceeds max " + limit.ToString() + " bytes"))
 	}
@@ -346,7 +371,11 @@ pub fun ValidateKafkaFrameLength(frameLen: I64, maxBytes: I64) -> Unit ! KafkaEr
 /// Validates an unframed Kafka protocol message payload against `maxBytes` (`<= 0` falls back to
 /// `DEFAULT_MAX_FRAME_BYTES`) before decoding.
 pub fun ValidateKafkaMessageSize(payload: List[U8], maxBytes: I64) -> Unit ! KafkaError {
-	let limit = if maxBytes <= 0 { DEFAULT_MAX_FRAME_BYTES } else { maxBytes }
+	let limit = if maxBytes <= 0 {
+		DEFAULT_MAX_FRAME_BYTES
+	} else {
+		maxBytes
+	}
 	if payload.Len() > limit {
 		return .Err(KafkaError.Limit("kafka wire: message size " + payload.Len().ToString() + " exceeds max " + limit.ToString() + " bytes"))
 	}
@@ -398,7 +427,8 @@ pub fun ValidateKafkaFramedPacket(frame: List[U8], maxBytes: I64) -> Unit ! Kafk
 	try ValidateKafkaFrameLength(prefixLen, maxBytes)
 	let actualLen = frame.Len() - 4
 	if prefixLen != actualLen {
-		return .Err(KafkaError.Codec("kafka wire: frame length prefix " + prefixLen.ToString() + " does not match actual payload size " + actualLen.ToString()))
+		return .Err(KafkaError.Codec("kafka wire: frame length prefix " + prefixLen.ToString() +
+			" does not match actual payload size " + actualLen.ToString()))
 	}
 	.Ok(.())
 }
@@ -419,16 +449,24 @@ pub fun UnframeKafkaPacket(buf: List[U8], off: I64) -> ?struct(List[U8], I64) ! 
 /// Rejects invalid offsets, negative lengths, and oversized frame lengths with
 /// `KafkaError` (`KafkaErrorCode.CorruptMessage`) before slicing or allocating payload bytes.
 /// Returns `.Ok(.None)` when more transport bytes are needed for an otherwise valid frame.
-pub fun UnframeKafkaPacketWithError(buf: List[U8], off: I64, maxFrameBytes: I64) -> ?struct(List[U8], I64) ! KafkaError {
+pub fun UnframeKafkaPacketWithError(
+	buf: List[U8],
+	off: I64,
+	maxFrameBytes: I64,
+) -> ?struct(List[U8], I64) ! KafkaError {
 	if off < 0 || off > buf.Len() {
 		return .Err(KafkaError.Codec("kafka wire: invalid frame offset " + off.ToString() + " for buffer length " + buf.Len().ToString()))
 	}
 	let avail = buf.Len() - off
-	if avail < 4 { return .Ok(.None) }
+	if avail < 4 {
+		return .Ok(.None)
+	}
 	var r = WireReader.FromRange(buf, off, off + 4)
 	let frameLen = try r.ReadI32() as I64
 	try ValidateKafkaFrameLength(frameLen, maxFrameBytes)
-	if avail < 4 + frameLen { return .Ok(.None) }
+	if avail < 4 + frameLen {
+		return .Ok(.None)
+	}
 	let payload = SliceBytes(buf, off + 4, off + 4 + frameLen)
 	.Ok(.Some(.(payload, 4 + frameLen)))
 }

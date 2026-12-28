@@ -4,7 +4,12 @@ import std.net
 import std.time
 
 def KafkaClient {
-	pub fun ProduceBatch(var self, topic: String, partition: I32, records: List[Record]) -> ProducePartitionResult ! KafkaError {
+	pub fun ProduceBatch(
+		var self,
+		topic: String,
+		partition: I32,
+		records: List[Record],
+	) -> ProducePartitionResult ! KafkaError {
 		if records.Len() == 0 {
 			return .Err(KafkaError.Client("kafka: ProduceBatch requires at least one record"))
 		}
@@ -17,12 +22,20 @@ def KafkaClient {
 			transactionalId: .None
 			acks: self.config.acks
 			timeoutMs: self.config.produceTimeoutMs
-			topicData: [ProduceTopicData{
-				name: topic
-				partitions: [ProducePartitionData{ index: partition; records: encodedBatch }]
-			}]
+			topicData: [
+				ProduceTopicData{
+					name: topic
+					partitions: [ProducePartitionData{ index: partition; records: encodedBatch }]
+				},
+			]
 		}
-		let frame = match EncodeProduceRequestWithMaxFrameBytes(5 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
+		let frame = match EncodeProduceRequestWithMaxFrameBytes(
+			5 as I16,
+			cid,
+			.Some(self.config.clientId),
+			req,
+			self.config.EffectiveMaxFrameBytes(),
+		) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
@@ -75,12 +88,22 @@ def KafkaClient {
 				transactionalId: .None
 				acks: self.config.acks
 				timeoutMs: self.config.produceTimeoutMs
-				topicData: [ProduceTopicData{
-					name: item.topic
-					partitions: [ProducePartitionData{ index: item.partition; records: encodedBatch }]
-				}]
+				topicData: [
+					ProduceTopicData{
+						name: item.topic
+						partitions: [
+							ProducePartitionData{ index: item.partition; records: encodedBatch },
+						]
+					},
+				]
 			}
-			let frame = match EncodeProduceRequestWithMaxFrameBytes(5 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
+			let frame = match EncodeProduceRequestWithMaxFrameBytes(
+				5 as I16,
+				cid,
+				.Some(self.config.clientId),
+				req,
+				self.config.EffectiveMaxFrameBytes(),
+			) {
 				.Ok(f) => f
 				.Err(e) => return .Err(e)
 			}
@@ -128,26 +151,66 @@ def KafkaClient {
 	}
 
 	/// Fetches records starting at `offset` from `(topic, partition)` using `Fetch` v5.
-	pub fun Fetch(var self, topic: String, partition: I32, offset: I64, maxBytes: I32) -> FetchPartitionResult ! KafkaError {
+	pub fun Fetch(
+		var self,
+		topic: String,
+		partition: I32,
+		offset: I64,
+		maxBytes: I32,
+	) -> FetchPartitionResult ! KafkaError {
 		self.FetchInternal(topic, partition, offset, maxBytes, true)
 	}
 
 	/// Fetches batches starting at `offset` from `(topic, partition)` without flattening
 	/// `part.batches` into `part.records`. Iterate `part.batches` or use `ForEachFetchRecord`.
-	pub fun FetchBatches(var self, topic: String, partition: I32, offset: I64, maxBytes: I32) -> FetchPartitionResult ! KafkaError {
+	pub fun FetchBatches(
+		var self,
+		topic: String,
+		partition: I32,
+		offset: I64,
+		maxBytes: I32,
+	) -> FetchPartitionResult ! KafkaError {
 		self.FetchInternal(topic, partition, offset, maxBytes, false)
 	}
 
-	fun FetchInternal(var self, topic: String, partition: I32, offset: I64, maxBytes: I32, flatten: Bool) -> FetchPartitionResult ! KafkaError {
-		let limit = if maxBytes <= 0 as I32 { self.config.fetchMaxBytes } else { maxBytes }
+	fun FetchInternal(
+		var self,
+		topic: String,
+		partition: I32,
+		offset: I64,
+		maxBytes: I32,
+		flatten: Bool,
+	) -> FetchPartitionResult ! KafkaError {
+		let limit = if maxBytes <= 0 as I32 {
+			self.config.fetchMaxBytes
+		} else {
+			maxBytes
+		}
 		let cid = self.AllocCorrelationId()
-		let req = FetchRequest.Single(topic, partition, offset, self.config.fetchMaxWaitMs, self.config.fetchMinBytes, limit)
-		let frame = match EncodeFetchRequestWithMaxFrameBytes(5 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
+		let req = FetchRequest.Single(
+			topic,
+			partition,
+			offset,
+			self.config.fetchMaxWaitMs,
+			self.config.fetchMinBytes,
+			limit,
+		)
+		let frame = match EncodeFetchRequestWithMaxFrameBytes(
+			5 as I16,
+			cid,
+			.Some(self.config.clientId),
+			req,
+			self.config.EffectiveMaxFrameBytes(),
+		) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
 		let payload = try self.RoundTrip(frame, cid)
-		let resp = match if flatten { DecodeFetchResponseWithMaxFrameBytes(5 as I16, payload, self.config.EffectiveMaxFrameBytes()) } else { DecodeFetchResponseBatchesWithMaxFrameBytes(5 as I16, payload, self.config.EffectiveMaxFrameBytes()) } {
+		let resp = match if flatten {
+			DecodeFetchResponseWithMaxFrameBytes(5 as I16, payload, self.config.EffectiveMaxFrameBytes())
+		} else {
+			DecodeFetchResponseBatchesWithMaxFrameBytes(5 as I16, payload, self.config.EffectiveMaxFrameBytes())
+		} {
 			.Ok(r) => r
 			.Err(e) => return .Err(e)
 		}
@@ -169,7 +232,13 @@ def KafkaClient {
 	pub fun FindCoordinator(var self, groupId: String) -> FindCoordinatorResponse ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = FindCoordinatorRequest{ key: groupId; keyType: COORDINATOR_TYPE_GROUP }
-		let frame = match EncodeFindCoordinatorRequestWithMaxFrameBytes(2 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
+		let frame = match EncodeFindCoordinatorRequestWithMaxFrameBytes(
+			2 as I16,
+			cid,
+			.Some(self.config.clientId),
+			req,
+			self.config.EffectiveMaxFrameBytes(),
+		) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
@@ -190,7 +259,14 @@ def KafkaClient {
 
 	/// Commits an offset for `(groupId, topic, partition)` using standalone `OffsetCommit` v3.
 
-	pub fun CommitOffset(var self, groupId: String, topic: String, partition: I32, offset: I64, metadata: ?String) -> Unit ! KafkaError {
+	pub fun CommitOffset(
+		var self,
+		groupId: String,
+		topic: String,
+		partition: I32,
+		offset: I64,
+		metadata: ?String,
+	) -> Unit ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = OffsetCommitRequest{
 			groupId: groupId
@@ -198,17 +274,27 @@ def KafkaClient {
 			memberId: ""
 			groupInstanceId: .None
 			retentionTimeMs: -1
-			topics: [OffsetCommitTopicRequest{
-				name: topic
-				partitions: [OffsetCommitPartitionRequest{
-					partitionIndex: partition
-					committedOffset: offset
-					committedLeaderEpoch: -1 as I32
-					committedMetadata: metadata
-				}]
-			}]
+			topics: [
+				OffsetCommitTopicRequest{
+					name: topic
+					partitions: [
+						OffsetCommitPartitionRequest{
+							partitionIndex: partition
+							committedOffset: offset
+							committedLeaderEpoch: -1 as I32
+							committedMetadata: metadata
+						},
+					]
+				},
+			]
 		}
-		let frame = match EncodeOffsetCommitRequestWithMaxFrameBytes(3 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
+		let frame = match EncodeOffsetCommitRequestWithMaxFrameBytes(
+			3 as I16,
+			cid,
+			.Some(self.config.clientId),
+			req,
+			self.config.EffectiveMaxFrameBytes(),
+		) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
@@ -231,13 +317,24 @@ def KafkaClient {
 	///
 	/// Note: If no offset has been committed yet, Kafka returns `committedOffset == -1` with `errorCode == .None`.
 
-	pub fun FetchOffset(var self, groupId: String, topic: String, partition: I32) -> OffsetFetchPartitionResult ! KafkaError {
+	pub fun FetchOffset(
+		var self,
+		groupId: String,
+		topic: String,
+		partition: I32,
+	) -> OffsetFetchPartitionResult ! KafkaError {
 		let cid = self.AllocCorrelationId()
 		let req = OffsetFetchRequest{
 			groupId: groupId
 			topics: .Some([OffsetFetchTopicRequest{ name: topic; partitionIndexes: [partition] }])
 		}
-		let frame = match EncodeOffsetFetchRequestWithMaxFrameBytes(3 as I16, cid, .Some(self.config.clientId), req, self.config.EffectiveMaxFrameBytes()) {
+		let frame = match EncodeOffsetFetchRequestWithMaxFrameBytes(
+			3 as I16,
+			cid,
+			.Some(self.config.clientId),
+			req,
+			self.config.EffectiveMaxFrameBytes(),
+		) {
 			.Ok(f) => f
 			.Err(e) => return .Err(e)
 		}
@@ -293,7 +390,13 @@ def Producer {
 
 	/// Produces a single record to `defaultTopic` on `partition`, returning its assigned offset.
 
-	pub fun Send(var self, partition: I32, key: ?List[U8], value: ?List[U8], headers: List[RecordHeader]) -> I64 ! KafkaError {
+	pub fun Send(
+		var self,
+		partition: I32,
+		key: ?List[U8],
+		value: ?List[U8],
+		headers: List[RecordHeader],
+	) -> I64 ! KafkaError {
 		let res = try self.client.Produce(self.defaultTopic, partition, key, value, headers)
 		.Ok(res.baseOffset)
 	}
@@ -302,13 +405,26 @@ def Producer {
 
 	pub fun SendString(var self, partition: I32, key: String, value: String) -> I64 ! KafkaError {
 		let emptyHeaders: List[RecordHeader] = []
-		let res = try self.client.Produce(self.defaultTopic, partition, .Some(StringToBytes(key)), .Some(StringToBytes(value)), emptyHeaders)
+		let res = try self.client.Produce(
+			self.defaultTopic,
+			partition,
+			.Some(StringToBytes(key)),
+			.Some(StringToBytes(value)),
+			emptyHeaders,
+		)
 		.Ok(res.baseOffset)
 	}
 
 	/// Produces a single record to an explicit `topic` and `partition`, returning its assigned offset.
 
-	pub fun SendTo(var self, topic: String, partition: I32, key: ?List[U8], value: ?List[U8], headers: List[RecordHeader]) -> I64 ! KafkaError {
+	pub fun SendTo(
+		var self,
+		topic: String,
+		partition: I32,
+		key: ?List[U8],
+		value: ?List[U8],
+		headers: List[RecordHeader],
+	) -> I64 ! KafkaError {
 		let res = try self.client.Produce(topic, partition, key, value, headers)
 		.Ok(res.baseOffset)
 	}
@@ -372,7 +488,12 @@ def Consumer {
 
 	/// Connects using an explicit `KafkaConfig` and creates a `Consumer`.
 
-	pub fun ConnectConfig(config: KafkaConfig, groupId: String, topic: String, partition: I32) -> Consumer ! KafkaError {
+	pub fun ConnectConfig(
+		config: KafkaConfig,
+		groupId: String,
+		topic: String,
+		partition: I32,
+	) -> Consumer ! KafkaError {
 		let client = try KafkaClient.ConnectConfig(config)
 		let maxB = client.config.fetchMaxBytes
 		.Ok(Consumer{

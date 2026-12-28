@@ -96,90 +96,258 @@ def KafkaErrorCode {
 	/// Decodes a signed 16-bit Kafka wire error code into a `KafkaErrorCode`.
 	pub fun FromCode(code: I16) -> KafkaErrorCode {
 		let c = code as I64
-		if c == -1 { return .UnknownServerError }
-		if c == 0 { return .None }
-		if c == 1 { return .OffsetOutOfRange }
-		if c == 2 { return .CorruptMessage }
-		if c == 3 { return .UnknownTopicOrPartition }
-		if c == 4 { return .InvalidFetchSize }
-		if c == 5 { return .LeaderNotAvailable }
-		if c == 6 { return .NotLeaderOrFollower }
-		if c == 7 { return .RequestTimedOut }
-		if c == 8 { return .BrokerNotAvailable }
-		if c == 9 { return .ReplicaNotAvailable }
-		if c == 10 { return .MessageTooLarge }
-		if c == 11 { return .StaleControllerEpoch }
-		if c == 12 { return .OffsetMetadataTooLarge }
-		if c == 13 { return .NetworkException }
-		if c == 14 { return .CoordinatorLoadInProgress }
-		if c == 15 { return .CoordinatorNotAvailable }
-		if c == 16 { return .NotCoordinator }
-		if c == 17 { return .InvalidTopicException }
-		if c == 18 { return .RecordListTooLarge }
-		if c == 19 { return .NotEnoughReplicas }
-		if c == 20 { return .NotEnoughReplicasAfterAppend }
-		if c == 21 { return .InvalidRequiredAcks }
-		if c == 22 { return .IllegalGeneration }
-		if c == 23 { return .InconsistentGroupProtocol }
-		if c == 24 { return .InvalidGroupId }
-		if c == 25 { return .UnknownMemberId }
-		if c == 26 { return .InvalidSessionTimeout }
-		if c == 27 { return .RebalanceInProgress }
-		if c == 28 { return .InvalidCommitOffsetSize }
-		if c == 29 { return .TopicAuthorizationFailed }
-		if c == 30 { return .GroupAuthorizationFailed }
-		if c == 31 { return .ClusterAuthorizationFailed }
-		if c == 32 { return .InvalidTimestamp }
-		if c == 33 { return .UnsupportedSaslMechanism }
-		if c == 34 { return .IllegalSaslState }
-		if c == 35 { return .UnsupportedVersion }
-		if c == 36 { return .TopicAlreadyExists }
-		if c == 37 { return .InvalidPartitions }
-		if c == 38 { return .InvalidReplicationFactor }
-		if c == 39 { return .InvalidReplicaAssignment }
-		if c == 40 { return .InvalidConfig }
-		if c == 41 { return .NotController }
-		if c == 42 { return .InvalidRequest }
-		if c == 43 { return .UnsupportedForMessageFormat }
-		if c == 44 { return .PolicyViolation }
-		if c == 45 { return .OutOfOrderSequenceNumber }
-		if c == 46 { return .DuplicateSequenceNumber }
-		if c == 47 { return .InvalidProducerEpoch }
-		if c == 48 { return .InvalidTxnState }
-		if c == 49 { return .InvalidProducerIdMapping }
-		if c == 50 { return .InvalidTransactionTimeout }
-		if c == 51 { return .ConcurrentTransactions }
-		if c == 52 { return .TransactionCoordinatorFenced }
-		if c == 53 { return .TransactionalIdAuthorizationFailed }
-		if c == 54 { return .SecurityDisabled }
-		if c == 55 { return .OperationNotAttempted }
-		if c == 56 { return .KafkaStorageError }
-		if c == 57 { return .LogDirNotFound }
-		if c == 58 { return .SaslAuthenticationFailed }
-		if c == 59 { return .UnknownProducerId }
-		if c == 60 { return .ReassignmentInProgress }
-		if c == 61 { return .DelegationTokenAuthDisabled }
-		if c == 62 { return .DelegationTokenNotFound }
-		if c == 63 { return .DelegationTokenOwnerMismatch }
-		if c == 64 { return .DelegationTokenRequestNotAllowed }
-		if c == 65 { return .DelegationTokenAuthorizationFailed }
-		if c == 66 { return .DelegationTokenExpired }
-		if c == 67 { return .InvalidPrincipalType }
-		if c == 68 { return .NonEmptyGroup }
-		if c == 69 { return .GroupIdNotFound }
-		if c == 70 { return .FetchSessionIdNotFound }
-		if c == 71 { return .InvalidFetchSessionEpoch }
-		if c == 72 { return .ListenerNotFound }
-		if c == 73 { return .TopicDeletionDisabled }
-		if c == 74 { return .FencedLeaderEpoch }
-		if c == 75 { return .UnknownLeaderEpoch }
-		if c == 76 { return .UnsupportedCompressionType }
-		if c == 77 { return .StaleBrokerEpoch }
-		if c == 78 { return .OffsetNotAvailable }
-		if c == 79 { return .MemberIdRequired }
-		if c == 80 { return .PreferredLeaderNotAvailable }
-		if c == 81 { return .GroupMaxSizeReached }
-		if c == 82 { return .FencedInstanceId }
+		if c == -1 {
+			return .UnknownServerError
+		}
+		if c == 0 {
+			return .None
+		}
+		if c == 1 {
+			return .OffsetOutOfRange
+		}
+		if c == 2 {
+			return .CorruptMessage
+		}
+		if c == 3 {
+			return .UnknownTopicOrPartition
+		}
+		if c == 4 {
+			return .InvalidFetchSize
+		}
+		if c == 5 {
+			return .LeaderNotAvailable
+		}
+		if c == 6 {
+			return .NotLeaderOrFollower
+		}
+		if c == 7 {
+			return .RequestTimedOut
+		}
+		if c == 8 {
+			return .BrokerNotAvailable
+		}
+		if c == 9 {
+			return .ReplicaNotAvailable
+		}
+		if c == 10 {
+			return .MessageTooLarge
+		}
+		if c == 11 {
+			return .StaleControllerEpoch
+		}
+		if c == 12 {
+			return .OffsetMetadataTooLarge
+		}
+		if c == 13 {
+			return .NetworkException
+		}
+		if c == 14 {
+			return .CoordinatorLoadInProgress
+		}
+		if c == 15 {
+			return .CoordinatorNotAvailable
+		}
+		if c == 16 {
+			return .NotCoordinator
+		}
+		if c == 17 {
+			return .InvalidTopicException
+		}
+		if c == 18 {
+			return .RecordListTooLarge
+		}
+		if c == 19 {
+			return .NotEnoughReplicas
+		}
+		if c == 20 {
+			return .NotEnoughReplicasAfterAppend
+		}
+		if c == 21 {
+			return .InvalidRequiredAcks
+		}
+		if c == 22 {
+			return .IllegalGeneration
+		}
+		if c == 23 {
+			return .InconsistentGroupProtocol
+		}
+		if c == 24 {
+			return .InvalidGroupId
+		}
+		if c == 25 {
+			return .UnknownMemberId
+		}
+		if c == 26 {
+			return .InvalidSessionTimeout
+		}
+		if c == 27 {
+			return .RebalanceInProgress
+		}
+		if c == 28 {
+			return .InvalidCommitOffsetSize
+		}
+		if c == 29 {
+			return .TopicAuthorizationFailed
+		}
+		if c == 30 {
+			return .GroupAuthorizationFailed
+		}
+		if c == 31 {
+			return .ClusterAuthorizationFailed
+		}
+		if c == 32 {
+			return .InvalidTimestamp
+		}
+		if c == 33 {
+			return .UnsupportedSaslMechanism
+		}
+		if c == 34 {
+			return .IllegalSaslState
+		}
+		if c == 35 {
+			return .UnsupportedVersion
+		}
+		if c == 36 {
+			return .TopicAlreadyExists
+		}
+		if c == 37 {
+			return .InvalidPartitions
+		}
+		if c == 38 {
+			return .InvalidReplicationFactor
+		}
+		if c == 39 {
+			return .InvalidReplicaAssignment
+		}
+		if c == 40 {
+			return .InvalidConfig
+		}
+		if c == 41 {
+			return .NotController
+		}
+		if c == 42 {
+			return .InvalidRequest
+		}
+		if c == 43 {
+			return .UnsupportedForMessageFormat
+		}
+		if c == 44 {
+			return .PolicyViolation
+		}
+		if c == 45 {
+			return .OutOfOrderSequenceNumber
+		}
+		if c == 46 {
+			return .DuplicateSequenceNumber
+		}
+		if c == 47 {
+			return .InvalidProducerEpoch
+		}
+		if c == 48 {
+			return .InvalidTxnState
+		}
+		if c == 49 {
+			return .InvalidProducerIdMapping
+		}
+		if c == 50 {
+			return .InvalidTransactionTimeout
+		}
+		if c == 51 {
+			return .ConcurrentTransactions
+		}
+		if c == 52 {
+			return .TransactionCoordinatorFenced
+		}
+		if c == 53 {
+			return .TransactionalIdAuthorizationFailed
+		}
+		if c == 54 {
+			return .SecurityDisabled
+		}
+		if c == 55 {
+			return .OperationNotAttempted
+		}
+		if c == 56 {
+			return .KafkaStorageError
+		}
+		if c == 57 {
+			return .LogDirNotFound
+		}
+		if c == 58 {
+			return .SaslAuthenticationFailed
+		}
+		if c == 59 {
+			return .UnknownProducerId
+		}
+		if c == 60 {
+			return .ReassignmentInProgress
+		}
+		if c == 61 {
+			return .DelegationTokenAuthDisabled
+		}
+		if c == 62 {
+			return .DelegationTokenNotFound
+		}
+		if c == 63 {
+			return .DelegationTokenOwnerMismatch
+		}
+		if c == 64 {
+			return .DelegationTokenRequestNotAllowed
+		}
+		if c == 65 {
+			return .DelegationTokenAuthorizationFailed
+		}
+		if c == 66 {
+			return .DelegationTokenExpired
+		}
+		if c == 67 {
+			return .InvalidPrincipalType
+		}
+		if c == 68 {
+			return .NonEmptyGroup
+		}
+		if c == 69 {
+			return .GroupIdNotFound
+		}
+		if c == 70 {
+			return .FetchSessionIdNotFound
+		}
+		if c == 71 {
+			return .InvalidFetchSessionEpoch
+		}
+		if c == 72 {
+			return .ListenerNotFound
+		}
+		if c == 73 {
+			return .TopicDeletionDisabled
+		}
+		if c == 74 {
+			return .FencedLeaderEpoch
+		}
+		if c == 75 {
+			return .UnknownLeaderEpoch
+		}
+		if c == 76 {
+			return .UnsupportedCompressionType
+		}
+		if c == 77 {
+			return .StaleBrokerEpoch
+		}
+		if c == 78 {
+			return .OffsetNotAvailable
+		}
+		if c == 79 {
+			return .MemberIdRequired
+		}
+		if c == 80 {
+			return .PreferredLeaderNotAvailable
+		}
+		if c == 81 {
+			return .GroupMaxSizeReached
+		}
+		if c == 82 {
+			return .FencedInstanceId
+		}
 		.Unknown(code)
 	}
 
@@ -510,7 +678,11 @@ def KafkaError {
 	/// Constructs a broker protocol error with a canonical `KafkaErrorCode`.
 
 	pub fun Protocol(code: KafkaErrorCode, message: String) -> KafkaError {
-		let msg = if message == "" { "kafka: broker error " + code.Name() + " (" + (code.Code() as I64).ToString() + ")" } else { message }
+		let msg = if message == "" {
+			"kafka: broker error " + code.Name() + " (" + (code.Code() as I64).ToString() + ")"
+		} else {
+			message
+		}
 		KafkaError{
 			kind: .Protocol
 			code: code
@@ -564,7 +736,9 @@ def KafkaError {
 	/// Returns the structured broker `KafkaErrorCode` if this error carries a non-success code,
 	/// or `.None` when the code is `.None`/ok (never `.Some(.None)`).
 	pub fun ErrorCode(self) -> ?KafkaErrorCode {
-		if self.code.IsOk() { return .None }
+		if self.code.IsOk() {
+			return .None
+		}
 		.Some(self.code)
 	}
 
@@ -576,7 +750,8 @@ def KafkaError {
 
 def KafkaError: Eq, ToString {
 	pub fun Eq(self, other: KafkaError) -> Bool {
-		self.kind == other.kind && self.code == other.code && self.message == other.message && self.isProtocolError == other.isProtocolError
+		self.kind == other.kind && self.code == other.code && self.message == other.message &&
+			self.isProtocolError == other.isProtocolError
 	}
 
 	/// Formats this error as a human-readable string.
