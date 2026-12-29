@@ -233,6 +233,7 @@ def RecordBatch {
 	/// automatically backfilling `batchLength` and the CRC32C checksum.
 	pub fun EncodeInto(self, var w: WireWriter) {
 		let batchStart = w.Len()
+		w.buf.Reserve(RECORD_BATCH_HEADER_SIZE)
 		w.WriteI64(self.baseOffset)
 		let batchLenPos = w.Len()
 		w.WriteI32(0 as I32) // placeholder for batchLength
@@ -425,7 +426,7 @@ def RecordBatch {
 			i += 1
 		}
 
-		// For COMPRESSION_GZIP, gzip-compress the encoded records slice in place before computing length and CRC32C.
+		// For COMPRESSION_GZIP, gzip-compress the encoded records slice before computing length and CRC32C.
 		if compression == COMPRESSION_GZIP && w.Len() > recStartPos {
 			let rawLen = w.Len() - recStartPos
 			let rawRecords = List[U8].WithCapacity(rawLen)
@@ -501,6 +502,423 @@ def RecordBatch {
 	}
 }
 
+/// Decoded header metadata of a Kafka RecordBatch v2 (`magic = 2`), returned by
+/// zero-allocation span decoding (`DecodeRecordBatchSpansInto`).
+pub struct RecordBatchHeader {
+	pub baseOffset: I64
+	pub partitionLeaderEpoch: I32
+	pub magic: I8
+	pub crc: U32
+	pub attributes: I16
+	pub lastOffsetDelta: I32
+	pub baseTimestamp: I64
+	pub maxTimestamp: I64
+	pub producerId: I64
+	pub producerEpoch: I16
+	pub baseSequence: I32
+	pub recordsCount: I32
+}
+
+/// Zero-copy span descriptor for a single Kafka RecordBatch v2 record inside the input slice.
+///
+/// `keyLen == -1` indicates a null key; `valueLen == -1` indicates a null value.
+/// When `headersCount > 0`, `buf[headersStart..headersEnd]` spans the validated raw header bytes.
+pub struct RecordSpan {
+	pub offset: I64
+	pub timestamp: I64
+	pub attributes: I8
+	pub keyStart: I64
+	pub keyLen: I64
+	pub valueStart: I64
+	pub valueLen: I64
+	pub headersCount: I64
+	pub headersStart: I64
+	pub headersEnd: I64
+}
+
+@Inline
+@NoGC
+fun ReadI16BeSlice(buf: Slice[U8], off: I64) -> I16 {
+	(((buf[off] as U32) << 8u32) | (buf[off + 1] as U32)) as U16 as I16
+}
+
+@Inline
+@NoGC
+fun ReadU32BeSlice(buf: Slice[U8], off: I64) -> U32 {
+	((buf[off] as U32) << 24u32) | ((buf[off + 1] as U32) << 16u32) |
+		((buf[off + 2] as U32) << 8u32) | (buf[off + 3] as U32)
+}
+
+@Inline
+@NoGC
+fun ReadI32BeSlice(buf: Slice[U8], off: I64) -> I32 {
+	ReadU32BeSlice(buf, off) as I32
+}
+
+@Inline
+@NoGC
+fun ReadI64BeSlice(buf: Slice[U8], off: I64) -> I64 {
+	let hi = ((buf[off] as U64) << 56u64) | ((buf[off + 1] as U64) << 48u64) |
+		((buf[off + 2] as U64) << 40u64) | ((buf[off + 3] as U64) << 32u64)
+	let lo = ((buf[off + 4] as U64) << 24u64) | ((buf[off + 5] as U64) << 16u64) |
+		((buf[off + 6] as U64) << 8u64) | (buf[off + 7] as U64)
+	(hi | lo) as I64
+}
+
+@NoGC
+fun DecodeZigZag32Slow(buf: Slice[U8], start: I64, end: I64) -> struct(I32, I64) {
+	var result: U32 = 0u32
+	var shift: I64 = 0
+	var pos = start
+	for pos < end {
+		let b = buf[pos]
+		pos += 1
+		if shift == 28 && (b & 0xF0u8) != 0u8 {
+			return .(0i32, -1)
+		}
+		result = result | (((b & 0x7Fu8) as U32) << (shift as U32))
+		if (b & 0x80u8) == 0u8 {
+			return .(ZigZagDecode32(result), pos)
+		}
+		shift += 7
+		if shift > 28 {
+			return .(0i32, -1)
+		}
+	}
+	.(0i32, -1)
+}
+
+@NoGC
+fun DecodeZigZag64Slow(buf: Slice[U8], start: I64, end: I64) -> struct(I64, I64) {
+	var result: U64 = 0u64
+	var shift: I64 = 0
+	var pos = start
+	for pos < end {
+		let b = buf[pos]
+		pos += 1
+		if shift == 63 && (b & 0xFEu8) != 0u8 {
+			return .(0, -1)
+		}
+		result = result | (((b & 0x7Fu8) as U64) << (shift as U64))
+		if (b & 0x80u8) == 0u8 {
+			return .(ZigZagDecode64(result), pos)
+		}
+		shift += 7
+		if shift > 63 {
+			return .(0, -1)
+		}
+	}
+	.(0, -1)
+}
+
+/// Zero-allocation RecordBatch v2 span decoder over `buf[start..]`.
+///
+/// Validates header framing, `magic == 2`, CRC32C checksum, compression codec, and every
+/// record's varint lengths and header boundaries, writing zero-copy `RecordSpan` slices into
+/// reusable buffer `dst` (which is cleared before decoding).
+///
+/// Requires uncompressed batches (`COMPRESSION_NONE`) whenever `recordsCount > 0`, because
+/// returned spans point directly into `buf`. For gzip-compressed batches, use `DecodeRecordBatchAt`.
+pub fun DecodeRecordBatchSpansInto(
+	buf: Slice[U8],
+	start: I64,
+	maxFrameBytes: I64,
+	dst: List[RecordSpan],
+) -> struct(RecordBatchHeader, I64) ! KafkaError {
+	dst.Clear()
+	let limit = if maxFrameBytes <= 0 {
+		DEFAULT_MAX_FRAME_BYTES
+	} else {
+		maxFrameBytes
+	}
+	if start < 0 || start > buf.Len() {
+		return .Err(KafkaError.Codec("kafka record batch: invalid start offset " + start.ToString() + " for buffer length " + buf.Len().ToString()))
+	}
+	if buf.Len() - start > limit {
+		return .Err(KafkaError.Limit("kafka record batch: buffer size " + (buf.Len() - start).ToString() + " exceeds max " +
+			limit.ToString() + " bytes"))
+	}
+	if buf.Len() - start < RECORD_BATCH_HEADER_SIZE {
+		return .Err(KafkaError.Codec("kafka record batch: buffer too short for RecordBatch v2 header"))
+	}
+	let baseOffset = ReadI64BeSlice(buf, start)
+	let batchLength = ReadI32BeSlice(buf, start + 8) as I64
+	if batchLength < 49 {
+		return .Err(KafkaError.Codec("kafka record batch: invalid batchLength " + batchLength.ToString()))
+	}
+	if batchLength > limit {
+		return .Err(KafkaError.Limit("kafka record batch: batchLength " + batchLength.ToString() + " exceeds max " + limit.ToString() + " bytes"))
+	}
+	let totalBatchSize = 12 + batchLength
+	if buf.Len() - start < totalBatchSize {
+		return .Err(KafkaError.Codec("kafka record batch: truncated batch (need " + totalBatchSize.ToString() +
+			" bytes, have " + (buf.Len() - start).ToString() + ")"))
+	}
+	let batchEnd = start + totalBatchSize
+	let partitionLeaderEpoch = ReadI32BeSlice(buf, start + 12)
+	let magic = buf[start + 16] as I8
+	if magic != RECORD_BATCH_MAGIC_V2 {
+		return .Err(KafkaError.Codec("kafka record batch: unsupported magic byte " + (magic as I64).ToString() + " (expected 2)"))
+	}
+	let crc = ReadU32BeSlice(buf, start + 17)
+	let crcStart = start + 21
+	let expectedCrc = Crc32cSlice(buf[crcStart..batchEnd])
+	if crc != expectedCrc {
+		return .Err(KafkaError.Codec("kafka record batch: CRC32C mismatch (got " + (crc as I64).ToString() + ", expected " +
+			(expectedCrc as I64).ToString() + ")"))
+	}
+
+	let attributes = ReadI16BeSlice(buf, start + 21)
+	let compression = ((attributes as I64) & 7) as I16
+	if compression != COMPRESSION_NONE && compression != COMPRESSION_GZIP {
+		return .Err(KafkaError.Codec("kafka record batch: unsupported compression codec " + (compression as I64).ToString() +
+			" (supported: none, gzip)"))
+	}
+	let lastOffsetDelta = ReadI32BeSlice(buf, start + 23)
+	let baseTimestamp = ReadI64BeSlice(buf, start + 27)
+	let maxTimestamp = ReadI64BeSlice(buf, start + 35)
+	let producerId = ReadI64BeSlice(buf, start + 43)
+	let producerEpoch = ReadI16BeSlice(buf, start + 51)
+	let baseSequence = ReadI32BeSlice(buf, start + 53)
+	let recordsCountI32 = ReadI32BeSlice(buf, start + 57)
+	let recordsCount = recordsCountI32 as I64
+	if recordsCount < 0 {
+		return .Err(KafkaError.Codec("kafka record batch: negative recordsCount " + recordsCount.ToString()))
+	}
+	if compression == COMPRESSION_GZIP && recordsCount > 0 {
+		return .Err(KafkaError.Codec("kafka record batch: DecodeRecordBatchSpansInto requires uncompressed batch (compression=0)"))
+	}
+
+	var pos = start + RECORD_BATCH_HEADER_SIZE
+	let remBytes = batchEnd - pos
+	let recHint = if recordsCount <= remBytes / 7 {
+		recordsCount
+	} else {
+		remBytes / 7
+	}
+	if recHint > 0 {
+		dst.Reserve(recHint)
+	}
+
+	var i: I64 = 0
+	for i < recordsCount {
+		if pos >= batchEnd {
+			return .Err(KafkaError.Codec("kafka record batch: unexpected end of buffer reading record length"))
+		}
+		var recLen: I64 = 0
+		let rlB = buf[pos]
+		if rlB < 0x80u8 {
+			pos += 1
+			recLen = ZigZagDecode32(rlB as U32) as I64
+		} else {
+			let .(v, nextPos) = DecodeZigZag32Slow(buf, pos, batchEnd)
+			if nextPos < 0 {
+				return .Err(KafkaError.Codec("kafka record batch: invalid record length varint"))
+			}
+			recLen = v as I64
+			pos = nextPos
+		}
+		if recLen < 0 || recLen > batchEnd - pos {
+			return .Err(KafkaError.Codec("kafka record batch: invalid record length " + recLen.ToString()))
+		}
+		let recEnd = pos + recLen
+		if pos >= recEnd {
+			return .Err(KafkaError.Codec("kafka record batch: truncated record attributes"))
+		}
+		let recAttrs = buf[pos] as I8
+		pos += 1
+
+		var tsDelta: I64 = 0
+		if pos >= recEnd {
+			return .Err(KafkaError.Codec("kafka record batch: truncated record timestampDelta"))
+		}
+		let tsB = buf[pos]
+		if tsB < 0x80u8 {
+			pos += 1
+			tsDelta = ZigZagDecode64(tsB as U64)
+		} else {
+			let .(v, nextPos) = DecodeZigZag64Slow(buf, pos, recEnd)
+			if nextPos < 0 {
+				return .Err(KafkaError.Codec("kafka record batch: invalid record timestampDelta varlong"))
+			}
+			tsDelta = v
+			pos = nextPos
+		}
+
+		var offDelta: I64 = 0
+		if pos >= recEnd {
+			return .Err(KafkaError.Codec("kafka record batch: truncated record offsetDelta"))
+		}
+		let odB = buf[pos]
+		if odB < 0x80u8 {
+			pos += 1
+			offDelta = ZigZagDecode32(odB as U32) as I64
+		} else {
+			let .(v, nextPos) = DecodeZigZag32Slow(buf, pos, recEnd)
+			if nextPos < 0 {
+				return .Err(KafkaError.Codec("kafka record batch: invalid record offsetDelta varint"))
+			}
+			offDelta = v as I64
+			pos = nextPos
+		}
+
+		var keyLen: I64 = 0
+		if pos >= recEnd {
+			return .Err(KafkaError.Codec("kafka record batch: truncated record keyLength"))
+		}
+		let klB = buf[pos]
+		if klB < 0x80u8 {
+			pos += 1
+			keyLen = ZigZagDecode32(klB as U32) as I64
+		} else {
+			let .(v, nextPos) = DecodeZigZag32Slow(buf, pos, recEnd)
+			if nextPos < 0 {
+				return .Err(KafkaError.Codec("kafka record batch: invalid record keyLength varint"))
+			}
+			keyLen = v as I64
+			pos = nextPos
+		}
+		var keyStart = pos
+		if keyLen >= 0 {
+			if keyLen > recEnd - pos {
+				return .Err(KafkaError.Codec("kafka record batch: truncated record key"))
+			}
+			pos += keyLen
+		} else {
+			keyLen = -1
+			keyStart = 0
+		}
+
+		var valLen: I64 = 0
+		if pos >= recEnd {
+			return .Err(KafkaError.Codec("kafka record batch: truncated record valueLength"))
+		}
+		let vlB = buf[pos]
+		if vlB < 0x80u8 {
+			pos += 1
+			valLen = ZigZagDecode32(vlB as U32) as I64
+		} else {
+			let .(v, nextPos) = DecodeZigZag32Slow(buf, pos, recEnd)
+			if nextPos < 0 {
+				return .Err(KafkaError.Codec("kafka record batch: invalid record valueLength varint"))
+			}
+			valLen = v as I64
+			pos = nextPos
+		}
+		var valStart = pos
+		if valLen >= 0 {
+			if valLen > recEnd - pos {
+				return .Err(KafkaError.Codec("kafka record batch: truncated record value"))
+			}
+			pos += valLen
+		} else {
+			valLen = -1
+			valStart = 0
+		}
+
+		var hdrCount: I64 = 0
+		if pos >= recEnd {
+			return .Err(KafkaError.Codec("kafka record batch: truncated record headersCount"))
+		}
+		let hcB = buf[pos]
+		if hcB < 0x80u8 {
+			pos += 1
+			hdrCount = ZigZagDecode32(hcB as U32) as I64
+		} else {
+			let .(v, nextPos) = DecodeZigZag32Slow(buf, pos, recEnd)
+			if nextPos < 0 {
+				return .Err(KafkaError.Codec("kafka record batch: invalid record headersCount varint"))
+			}
+			hdrCount = v as I64
+			pos = nextPos
+		}
+		if hdrCount < 0 {
+			return .Err(KafkaError.Codec("kafka record batch: negative headersCount " + hdrCount.ToString()))
+		}
+		let headersStart = pos
+		if hdrCount > 0 {
+			var hi: I64 = 0
+			for hi < hdrCount {
+				if pos >= recEnd {
+					return .Err(KafkaError.Codec("kafka record batch: truncated header keyLength"))
+				}
+				var hkLen: I64 = 0
+				let hklB = buf[pos]
+				if hklB < 0x80u8 {
+					pos += 1
+					hkLen = ZigZagDecode32(hklB as U32) as I64
+				} else {
+					let .(v, nextPos) = DecodeZigZag32Slow(buf, pos, recEnd)
+					if nextPos < 0 {
+						return .Err(KafkaError.Codec("kafka record batch: invalid header keyLength varint"))
+					}
+					hkLen = v as I64
+					pos = nextPos
+				}
+				if hkLen < 0 || hkLen > recEnd - pos {
+					return .Err(KafkaError.Codec("kafka record batch: negative or truncated header key length"))
+				}
+				pos += hkLen
+				if pos >= recEnd {
+					return .Err(KafkaError.Codec("kafka record batch: truncated header valueLength"))
+				}
+				var hvLen: I64 = 0
+				let hvlB = buf[pos]
+				if hvlB < 0x80u8 {
+					pos += 1
+					hvLen = ZigZagDecode32(hvlB as U32) as I64
+				} else {
+					let .(v, nextPos) = DecodeZigZag32Slow(buf, pos, recEnd)
+					if nextPos < 0 {
+						return .Err(KafkaError.Codec("kafka record batch: invalid header valueLength varint"))
+					}
+					hvLen = v as I64
+					pos = nextPos
+				}
+				if hvLen >= 0 {
+					if hvLen > recEnd - pos {
+						return .Err(KafkaError.Codec("kafka record batch: truncated header value"))
+					}
+					pos += hvLen
+				}
+				hi += 1
+			}
+		}
+		let headersEnd = pos
+
+		dst.Push(RecordSpan{
+			offset: baseOffset + offDelta
+			timestamp: baseTimestamp + tsDelta
+			attributes: recAttrs
+			keyStart: keyStart
+			keyLen: keyLen
+			valueStart: valStart
+			valueLen: valLen
+			headersCount: hdrCount
+			headersStart: headersStart
+			headersEnd: headersEnd
+		})
+		pos = recEnd
+		i += 1
+	}
+
+	let header = RecordBatchHeader{
+		baseOffset: baseOffset
+		partitionLeaderEpoch: partitionLeaderEpoch
+		magic: magic
+		crc: crc
+		attributes: attributes
+		lastOffsetDelta: lastOffsetDelta
+		baseTimestamp: baseTimestamp
+		maxTimestamp: maxTimestamp
+		producerId: producerId
+		producerEpoch: producerEpoch
+		baseSequence: baseSequence
+		recordsCount: recordsCountI32
+	}
+	.Ok(.(header, totalBatchSize))
+}
+
 fun DecodeRecordBatchAtInternal(
 	buf: List[U8],
 	start: I64,
@@ -521,9 +939,9 @@ fun DecodeRecordBatchAtInternal(
 	if buf.Len() - start < RECORD_BATCH_HEADER_SIZE {
 		return .Err(KafkaError.Codec("kafka record batch: buffer too short for RecordBatch v2 header"))
 	}
-	var r = WireReader.FromRange(buf, start, buf.Len())
-	let baseOffset = try r.ReadI64()
-	let batchLength = try r.ReadI32() as I64
+	let raw = buf.AsSlice()
+	let baseOffset = ReadI64BeSlice(raw, start)
+	let batchLength = ReadI32BeSlice(raw, start + 8) as I64
 	if batchLength < 49 {
 		return .Err(KafkaError.Codec("kafka record batch: invalid batchLength " + batchLength.ToString()))
 	}
@@ -537,47 +955,47 @@ fun DecodeRecordBatchAtInternal(
 	}
 	let batchEnd = start + totalBatchSize
 
-	let partitionLeaderEpoch = try r.ReadI32()
-	let magic = try r.ReadI8()
+	let partitionLeaderEpoch = ReadI32BeSlice(raw, start + 12)
+	let magic = raw[start + 16] as I8
 	if magic != RECORD_BATCH_MAGIC_V2 {
 		return .Err(KafkaError.Codec("kafka record batch: unsupported magic byte " + (magic as I64).ToString() + " (expected 2)"))
 	}
-	let crc = try r.ReadU32()
+	let crc = ReadU32BeSlice(raw, start + 17)
 
 	// Verify CRC32C from attributes (offset start + 21) through batchEnd.
-	let crcStart = r.pos
-	let expectedCrc = Crc32cRange(buf, crcStart, batchEnd)
+	let crcStart = start + 21
+	let expectedCrc = Crc32cSlice(raw[crcStart..batchEnd])
 	if crc != expectedCrc {
 		return .Err(KafkaError.Codec("kafka record batch: CRC32C mismatch (got " + (crc as I64).ToString() + ", expected " +
 			(expectedCrc as I64).ToString() + ")"))
 	}
 
-	// Restrict reader to this batch's exact boundary.
-	var br = WireReader.FromRange(buf, crcStart, batchEnd)
-	let attributes = try br.ReadI16()
+	let attributes = ReadI16BeSlice(raw, start + 21)
 	let compression = ((attributes as I64) & 7) as I16
 	if compression != COMPRESSION_NONE && compression != COMPRESSION_GZIP {
 		return .Err(KafkaError.Codec("kafka record batch: unsupported compression codec " + (compression as I64).ToString() +
 			" (supported: none, gzip)"))
 	}
 
-	let lastOffsetDelta = try br.ReadI32()
-	let baseTimestamp = try br.ReadI64()
-	let maxTimestamp = try br.ReadI64()
-	let producerId = try br.ReadI64()
-	let producerEpoch = try br.ReadI16()
-	let baseSequence = try br.ReadI32()
-	let recordsCount = try br.ReadI32() as I64
+	let lastOffsetDelta = ReadI32BeSlice(raw, start + 23)
+	let baseTimestamp = ReadI64BeSlice(raw, start + 27)
+	let maxTimestamp = ReadI64BeSlice(raw, start + 35)
+	let producerId = ReadI64BeSlice(raw, start + 43)
+	let producerEpoch = ReadI16BeSlice(raw, start + 51)
+	let baseSequence = ReadI32BeSlice(raw, start + 53)
+	let recordsCount = ReadI32BeSlice(raw, start + 57) as I64
 	if recordsCount < 0 {
 		return .Err(KafkaError.Codec("kafka record batch: negative recordsCount " + recordsCount.ToString()))
 	}
 
 	// If gzip-compressed, decompress the records payload with a strict bomb cap equal to `limit`.
-	var recReader = br
+	var recSource = buf
+	var pos = start + RECORD_BATCH_HEADER_SIZE
+	var recLimit = batchEnd
 	if compression == COMPRESSION_GZIP && recordsCount > 0 {
-		let compLen = br.Remaining()
+		let compLen = batchEnd - pos
 		let compBytes = List[U8].WithCapacity(compLen)
-		compBytes.AppendSlice(buf[br.pos..batchEnd])
+		compBytes.AppendSlice(raw[pos..batchEnd])
 		let decompressed = match gzip.GzipDecompressWithLimit(compBytes, limit) {
 			.Ok(out) => out
 			.Err(ge) => {
@@ -587,12 +1005,15 @@ fun DecodeRecordBatchAtInternal(
 				return .Err(KafkaError.Codec("kafka record batch: corrupt gzip payload: " + ge.ToString()))
 			}
 		}
-		recReader = WireReader.New(decompressed)
+		recSource = decompressed
+		pos = 0
+		recLimit = recSource.Len()
 	}
 
+	let recSlice = recSource.AsSlice()
 	// Capacity hint is bounded by the minimum encoded record size (7 bytes) to
 	// avoid over-allocating on malformed/truncated record counts (overflow-safe division).
-	let remBytes = recReader.Remaining()
+	let remBytes = recLimit - pos
 	let recHint = if recordsCount <= remBytes / 7 {
 		recordsCount
 	} else {
@@ -601,33 +1022,146 @@ fun DecodeRecordBatchAtInternal(
 	let records = List[Record].WithCapacity(if recHint > 0 { recHint } else { 0 })
 	var i: I64 = 0
 	for i < recordsCount {
-		let recLen = try recReader.ReadVarint() as I64
-		if recLen < 0 || recLen > recReader.Remaining() {
+		if pos >= recLimit {
+			return .Err(KafkaError.Codec("kafka record batch: unexpected end of buffer reading record length"))
+		}
+		var recLen: I64 = 0
+		let rlB = recSlice[pos]
+		if rlB < 0x80u8 {
+			pos += 1
+			recLen = ZigZagDecode32(rlB as U32) as I64
+		} else {
+			let .(v, nextPos) = DecodeZigZag32Slow(recSlice, pos, recLimit)
+			if nextPos < 0 {
+				return .Err(KafkaError.Codec("kafka record batch: invalid record length varint"))
+			}
+			recLen = v as I64
+			pos = nextPos
+		}
+		if recLen < 0 || recLen > recLimit - pos {
 			return .Err(KafkaError.Codec("kafka record batch: invalid record length " + recLen.ToString()))
 		}
-		let recEnd = recReader.pos + recLen
-		let savedEnd = recReader.end
-		recReader.end = recEnd
+		let recEnd = pos + recLen
+		if pos >= recEnd {
+			return .Err(KafkaError.Codec("kafka record batch: truncated record attributes"))
+		}
+		let recAttrs = recSlice[pos] as I8
+		pos += 1
 
-		let recAttrs = try recReader.ReadI8()
-		let tsDelta = try recReader.ReadVarlong()
-		let offDelta = try recReader.ReadVarint() as I64
+		var tsDelta: I64 = 0
+		if pos >= recEnd {
+			return .Err(KafkaError.Codec("kafka record batch: truncated record timestampDelta"))
+		}
+		let tsB = recSlice[pos]
+		if tsB < 0x80u8 {
+			pos += 1
+			tsDelta = ZigZagDecode64(tsB as U64)
+		} else {
+			let .(v, nextPos) = DecodeZigZag64Slow(recSlice, pos, recEnd)
+			if nextPos < 0 {
+				return .Err(KafkaError.Codec("kafka record batch: invalid record timestampDelta varlong"))
+			}
+			tsDelta = v
+			pos = nextPos
+		}
 
-		let keyLen = try recReader.ReadVarint() as I64
+		var offDelta: I64 = 0
+		if pos >= recEnd {
+			return .Err(KafkaError.Codec("kafka record batch: truncated record offsetDelta"))
+		}
+		let odB = recSlice[pos]
+		if odB < 0x80u8 {
+			pos += 1
+			offDelta = ZigZagDecode32(odB as U32) as I64
+		} else {
+			let .(v, nextPos) = DecodeZigZag32Slow(recSlice, pos, recEnd)
+			if nextPos < 0 {
+				return .Err(KafkaError.Codec("kafka record batch: invalid record offsetDelta varint"))
+			}
+			offDelta = v as I64
+			pos = nextPos
+		}
+
+		var keyLen: I64 = 0
+		if pos >= recEnd {
+			return .Err(KafkaError.Codec("kafka record batch: truncated record keyLength"))
+		}
+		let klB = recSlice[pos]
+		if klB < 0x80u8 {
+			pos += 1
+			keyLen = ZigZagDecode32(klB as U32) as I64
+		} else {
+			let .(v, nextPos) = DecodeZigZag32Slow(recSlice, pos, recEnd)
+			if nextPos < 0 {
+				return .Err(KafkaError.Codec("kafka record batch: invalid record keyLength varint"))
+			}
+			keyLen = v as I64
+			pos = nextPos
+		}
 		var keyOpt: ?List[U8] = .None
 		if keyLen >= 0 {
-			let k = try recReader.ReadRawBytes(keyLen)
-			keyOpt = .Some(k)
+			if keyLen > recEnd - pos {
+				return .Err(KafkaError.Codec("kafka record batch: truncated record key"))
+			}
+			if keyLen == 0 {
+				let emptyK: List[U8] = []
+				keyOpt = .Some(emptyK)
+			} else {
+				let k = List[U8].WithCapacity(keyLen)
+				k.AppendSlice(recSlice[pos..pos + keyLen])
+				keyOpt = .Some(k)
+				pos += keyLen
+			}
 		}
 
-		let valLen = try recReader.ReadVarint() as I64
+		var valLen: I64 = 0
+		if pos >= recEnd {
+			return .Err(KafkaError.Codec("kafka record batch: truncated record valueLength"))
+		}
+		let vlB = recSlice[pos]
+		if vlB < 0x80u8 {
+			pos += 1
+			valLen = ZigZagDecode32(vlB as U32) as I64
+		} else {
+			let .(v, nextPos) = DecodeZigZag32Slow(recSlice, pos, recEnd)
+			if nextPos < 0 {
+				return .Err(KafkaError.Codec("kafka record batch: invalid record valueLength varint"))
+			}
+			valLen = v as I64
+			pos = nextPos
+		}
 		var valOpt: ?List[U8] = .None
 		if valLen >= 0 {
-			let v = try recReader.ReadRawBytes(valLen)
-			valOpt = .Some(v)
+			if valLen > recEnd - pos {
+				return .Err(KafkaError.Codec("kafka record batch: truncated record value"))
+			}
+			if valLen == 0 {
+				let emptyV: List[U8] = []
+				valOpt = .Some(emptyV)
+			} else {
+				let v = List[U8].WithCapacity(valLen)
+				v.AppendSlice(recSlice[pos..pos + valLen])
+				valOpt = .Some(v)
+				pos += valLen
+			}
 		}
 
-		let hdrCount = try recReader.ReadVarint() as I64
+		var hdrCount: I64 = 0
+		if pos >= recEnd {
+			return .Err(KafkaError.Codec("kafka record batch: truncated record headersCount"))
+		}
+		let hcB = recSlice[pos]
+		if hcB < 0x80u8 {
+			pos += 1
+			hdrCount = ZigZagDecode32(hcB as U32) as I64
+		} else {
+			let .(v, nextPos) = DecodeZigZag32Slow(recSlice, pos, recEnd)
+			if nextPos < 0 {
+				return .Err(KafkaError.Codec("kafka record batch: invalid record headersCount varint"))
+			}
+			hdrCount = v as I64
+			pos = nextPos
+		}
 		if hdrCount < 0 {
 			return .Err(KafkaError.Codec("kafka record batch: negative headersCount " + hdrCount.ToString()))
 		}
@@ -635,24 +1169,75 @@ fun DecodeRecordBatchAtInternal(
 			let empty: List[RecordHeader] = []
 			empty
 		} else {
-			let hdrHint = if hdrCount <= recReader.Remaining() / 2 {
+			let remHdr = recEnd - pos
+			let hdrHint = if hdrCount <= remHdr / 2 {
 				hdrCount
 			} else {
-				recReader.Remaining() / 2
+				remHdr / 2
 			}
 			let hlist = List[RecordHeader].WithCapacity(if hdrHint > 0 { hdrHint } else { 0 })
 			var hi: I64 = 0
 			for hi < hdrCount {
-				let hkLen = try recReader.ReadVarint() as I64
+				if pos >= recEnd {
+					return .Err(KafkaError.Codec("kafka record batch: truncated header keyLength"))
+				}
+				var hkLen: I64 = 0
+				let hklB = recSlice[pos]
+				if hklB < 0x80u8 {
+					pos += 1
+					hkLen = ZigZagDecode32(hklB as U32) as I64
+				} else {
+					let .(v, nextPos) = DecodeZigZag32Slow(recSlice, pos, recEnd)
+					if nextPos < 0 {
+						return .Err(KafkaError.Codec("kafka record batch: invalid header keyLength varint"))
+					}
+					hkLen = v as I64
+					pos = nextPos
+				}
 				if hkLen < 0 {
 					return .Err(KafkaError.Codec("kafka record batch: negative header key length"))
 				}
-				let hk = try recReader.ReadRawString(hkLen)
-				let hvLen = try recReader.ReadVarint() as I64
+				if hkLen > recEnd - pos {
+					return .Err(KafkaError.Codec("kafka record batch: truncated header key"))
+				}
+				let hk = if hkLen == 0 {
+					""
+				} else {
+					let s = String.FromBytes(recSlice[pos..pos + hkLen])
+					pos += hkLen
+					s
+				}
+
+				if pos >= recEnd {
+					return .Err(KafkaError.Codec("kafka record batch: truncated header valueLength"))
+				}
+				var hvLen: I64 = 0
+				let hvlB = recSlice[pos]
+				if hvlB < 0x80u8 {
+					pos += 1
+					hvLen = ZigZagDecode32(hvlB as U32) as I64
+				} else {
+					let .(v, nextPos) = DecodeZigZag32Slow(recSlice, pos, recEnd)
+					if nextPos < 0 {
+						return .Err(KafkaError.Codec("kafka record batch: invalid header valueLength varint"))
+					}
+					hvLen = v as I64
+					pos = nextPos
+				}
 				var hvOpt: ?List[U8] = .None
 				if hvLen >= 0 {
-					let hv = try recReader.ReadRawBytes(hvLen)
-					hvOpt = .Some(hv)
+					if hvLen > recEnd - pos {
+						return .Err(KafkaError.Codec("kafka record batch: truncated header value"))
+					}
+					if hvLen == 0 {
+						let emptyHv: List[U8] = []
+						hvOpt = .Some(emptyHv)
+					} else {
+						let hv = List[U8].WithCapacity(hvLen)
+						hv.AppendSlice(recSlice[pos..pos + hvLen])
+						hvOpt = .Some(hv)
+						pos += hvLen
+					}
 				}
 				hlist.Push(RecordHeader{ key: hk; value: hvOpt })
 				hi += 1
@@ -669,8 +1254,7 @@ fun DecodeRecordBatchAtInternal(
 			headers: hdrs
 		})
 
-		recReader.end = savedEnd
-		recReader.pos = recEnd
+		pos = recEnd
 		i += 1
 	}
 

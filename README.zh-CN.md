@@ -32,6 +32,7 @@
   - 提供大端原语、无符号 varint、防溢出 ZigZag `VARINT`/`VARLONG`、nullable/compact 字符串与数组、KIP-482 `TAG_BUFFER`。
   - 纯 Lin **CRC32C（Castagnoli，反射多项式 `0x82F63B78`）**，通过 RFC 3720 / iSCSI 附录 B.4 全部测试向量（`"123456789" -> 0xE3069283`）。
   - 完整 **RecordBatch v2（`magic = 2`）** 编解码器，支持多批次解码及截断尾批安全处理。
+  - **零分配热路径编解码**：新增 `FrameKafkaPacketInto`、`UnframeKafkaSpan`、`WireWriter.Reset` / `WriteRawSlice`、`Crc32cSlice` / `Crc32cUpdateSlice` 与 `DecodeRecordBatchSpansInto`（`RecordBatchHeader` + `RecordSpan`），在保留完整 CRC32C 与记录头边界校验的前提下实现 `0 B/op`、`0 allocs/op` 编解码。
   - 规范化 `KafkaErrorCode` 枚举（`IsOk()`、`IsRetriable()`、`Name()`）。
 - **已支持 Kafka 协议 API**：
   - `ApiVersions`（v0–v3，自动兼容 v3 -> v0 回退）
@@ -51,7 +52,7 @@
 
 ```toml
 [dependencies]
-"lin-community/kafka" = "0.3.1"
+"lin-community/kafka" = "0.3.4"
 ```
 
 ```bash
@@ -135,6 +136,23 @@ fun StreamExample() -> Unit ! kafka.KafkaError {
 	.Ok(.())
 }
 ```
+
+## 性能基准（Benchmarks）
+
+在 Apple M6（`aarch64-macos`，Lin `0.22.0-rc.1`）下使用 `lin bench . --samples 5 --time 200ms` 实测，对比 `0.3.3` 基线与 `0.3.4`（无 GC pin 大端读取、单遍 `KafkaProtocol.decode`、内联 `< 0x80` ZigZag 快路径与零分配 `*Into` / span 编解码）：
+
+| 基准项 | `0.3.3` 中位数 | `0.3.4` 中位数 | `0.3.4` 吞吐 | `0.3.4` 分配 | 加速比 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchKafkaCrc32c64KB` | `7.1 us` | `5.3 us` | `11.62 GB/s` | `0 B / 0` | `1.34×` |
+| `BenchKafkaWireRoundTrip64KB` | `17.4 us` | `9.2 us` | `6.66 GB/s` | `256.2 KB / 8` | `1.89×` |
+| `BenchKafkaWireRoundTripInto64KB`（零分配） | `17.4 us`* | `751.2 ns` | `81.25 GB/s` | `0 B / 0` | `23.16×` |
+| `BenchKafkaRecordBatchEncodeDecode64` | `114.3 us` | `86.5 us` | `52.1 MB/s` | `28.8 KB / 579` | `1.32×` |
+| `BenchKafkaRecordBatchEncodeIntoDecodeSpans64`（零分配） | `114.3 us`* | `20.7 us` | `218.0 MB/s` | `0 B / 0` | `5.52×` |
+| `BenchKafkaProduceSendRecv64KB` | `5.3 us` | `4.6 us` | `13.41 GB/s` | `65.4 KB / 9` | `1.15×` |
+| `BenchSmartKafkaReadBufferDecodeAndSharedBytes/readbuffer_decode` | `414.9 ns` | `348.2 ns` | `156.1 MB/s` | `113 B / 2` | `1.19×` |
+| `BenchSmartKafkaReadBufferDecodeAndSharedBytes/shared_bytes_encode` | `381.3 ns` | `325.2 ns` | `155.4 MB/s` | `128 B / 3` | `1.17×` |
+
+*\*与 `0.3.3` 同负载 / 同 64 条记录批次的分配式往返基线对比。*
 
 ## 测试与验证
 

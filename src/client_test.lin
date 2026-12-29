@@ -2152,6 +2152,6 @@ fun BenchKafkaTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 		b.Keep(got)
 	}
 	tr.Close()
-	listener.Close()
 	_ = serverTask.Join()
+	listener.Close()
 }

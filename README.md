@@ -32,6 +32,7 @@ Pure-Lin Apache Kafka binary wire protocol client for the [Lin](https://github.c
   - Big-endian binary primitives, unsigned base-128 varint, overflow-free ZigZag `VARINT` / `VARLONG`, nullable & compact strings/bytes/arrays, and KIP-482 `TAG_BUFFER` tagged fields.
   - Pure-Lin **CRC32C (Castagnoli, reflected polynomial `0x82F63B78`)** verified against all RFC 3720 / iSCSI Appendix B.4 test vectors (`"123456789" -> 0xE3069283`).
   - Full **RecordBatch v2 (`magic = 2`)** encoder & decoder with automatic `batchLength` / CRC32C generation, integrity verification, per-record keys/values/headers/offsets/timestamps, multi-batch decoding, and graceful handling of `max_bytes`-truncated trailing batches.
+  - **Zero-Allocation Hot-Path Codecs**: `FrameKafkaPacketInto`, `UnframeKafkaSpan`, `WireWriter.Reset` / `WriteRawSlice`, `Crc32cSlice` / `Crc32cUpdateSlice`, and `DecodeRecordBatchSpansInto` (`RecordBatchHeader` + `RecordSpan`) for `0 B/op`, `0 allocs/op` framing and RecordBatch v2 scanning with full CRC32C and header-boundary validation.
   - Canonical `KafkaErrorCode` enum (`None`, `UnknownTopicOrPartition`, `NotLeaderOrFollower`, `TopicAlreadyExists`, `CoordinatorLoadInProgress`, `UnsupportedVersion`, etc.) with `IsOk()`, `IsRetriable()`, and `Name()`.
 - **Apache Kafka Protocol APIs**:
   - `ApiVersions` (v0–v3, with automatic KIP-511 v3 -> v0 fallback)
@@ -56,7 +57,7 @@ Pure-Lin Apache Kafka binary wire protocol client for the [Lin](https://github.c
 
 ```toml
 [dependencies]
-"lin-community/kafka" = "0.3.1"
+"lin-community/kafka" = "0.3.4"
 ```
 
 ```bash
@@ -144,6 +145,23 @@ fun StreamExample() -> Unit ! kafka.KafkaError {
 	.Ok(.())
 }
 ```
+
+## Benchmarks
+
+Measured with `lin bench . --samples 5 --time 200ms` on Apple M6 (`aarch64-macos`, Lin `0.22.0-rc.1`), comparing `0.3.3` baseline against `0.3.4` (zero-pin big-endian wire reads, single-pass `KafkaProtocol.decode`, inlined `< 0x80` ZigZag fast paths, and zero-alloc `*Into` / span codecs):
+
+| Benchmark | `0.3.3` Median | `0.3.4` Median | Throughput (`0.3.4`) | Allocs (`0.3.4`) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchKafkaCrc32c64KB` | `7.1 us` | `5.3 us` | `11.62 GB/s` | `0 B / 0` | `1.34×` |
+| `BenchKafkaWireRoundTrip64KB` | `17.4 us` | `9.2 us` | `6.66 GB/s` | `256.2 KB / 8` | `1.89×` |
+| `BenchKafkaWireRoundTripInto64KB` (zero-alloc) | `17.4 us`* | `751.2 ns` | `81.25 GB/s` | `0 B / 0` | `23.16×` |
+| `BenchKafkaRecordBatchEncodeDecode64` | `114.3 us` | `86.5 us` | `52.1 MB/s` | `28.8 KB / 579` | `1.32×` |
+| `BenchKafkaRecordBatchEncodeIntoDecodeSpans64` (zero-alloc) | `114.3 us`* | `20.7 us` | `218.0 MB/s` | `0 B / 0` | `5.52×` |
+| `BenchKafkaProduceSendRecv64KB` | `5.3 us` | `4.6 us` | `13.41 GB/s` | `65.4 KB / 9` | `1.15×` |
+| `BenchSmartKafkaReadBufferDecodeAndSharedBytes/readbuffer_decode` | `414.9 ns` | `348.2 ns` | `156.1 MB/s` | `113 B / 2` | `1.19×` |
+| `BenchSmartKafkaReadBufferDecodeAndSharedBytes/shared_bytes_encode` | `381.3 ns` | `325.2 ns` | `155.4 MB/s` | `128 B / 3` | `1.17×` |
+
+*\*Compared against the `0.3.3` allocating round-trip baseline over the identical payload / 64-record batch.*
 
 ## Testing
 

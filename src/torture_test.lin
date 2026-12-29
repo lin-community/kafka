@@ -270,3 +270,165 @@ fun TestKafkaConcurrentTortureRaceStress(t: ^testing.Test) {
 	}
 	t.Equal(total, 4 * 150 * 4)
 }
+
+@Test
+fun TestKafkaZeroAllocFrameIntoAndUnframeSpan(t: ^testing.Test) {
+	let payload = StringToBytes("kafka-frame-span-payload-0123456789")
+	let out: List[U8] = List[U8].WithCapacity(128)
+	t.AssertOk(FrameKafkaPacketInto(payload.AsSlice(), 1024, out))
+	let legacy = FrameKafkaPacket(payload)
+	t.Assert(BytesEqual(out, legacy))
+
+	// Reuse `out` with a different payload (empty payload).
+	let empty: List[U8] = []
+	t.AssertOk(FrameKafkaPacketInto(empty.AsSlice(), 1024, out))
+	t.Equal(out.Len(), 4)
+	let emptySpan = t.AssertOk(UnframeKafkaSpan(out.AsSlice(), 0, 1024))
+	match emptySpan {
+		.Some(span) => {
+			t.Equal(span.0, 4)
+			t.Equal(span.1, 0)
+			t.Equal(span.2, 4)
+		}
+		.None => t.Fail("expected complete empty frame span")
+	}
+
+	// Concatenated two frames with non-zero offset + trailing partial frame.
+	t.AssertOk(FrameKafkaPacketInto(payload.AsSlice(), 1024, out))
+	let stream: List[U8] = List[U8].WithCapacity(out.Len() * 2 + 2)
+	stream.AppendSlice(out.AsSlice())
+	stream.AppendSlice(out.AsSlice())
+	stream.Push(0u8)
+	stream.Push(0u8)
+
+	let first = t.AssertOk(UnframeKafkaSpan(stream.AsSlice(), 0, 1024))
+	var consumed1: I64 = 0
+	match first {
+		.Some(span) => {
+			t.Equal(span.0, 4)
+			t.Equal(span.1, payload.Len())
+			t.Equal(span.2, 4 + payload.Len())
+			t.Equal(String.FromBytes(stream.AsSlice()[span.0..span.0 + span.1]), "kafka-frame-span-payload-0123456789")
+			consumed1 = span.2
+		}
+		.None => t.Fail("expected first span")
+	}
+	let second = t.AssertOk(UnframeKafkaSpan(stream.AsSlice(), consumed1, 1024))
+	match second {
+		.Some(span) => {
+			t.Equal(span.0, consumed1 + 4)
+			t.Equal(span.1, payload.Len())
+			t.Equal(span.2, 4 + payload.Len())
+		}
+		.None => t.Fail("expected second span")
+	}
+	let partial = t.AssertOk(UnframeKafkaSpan(stream.AsSlice(), consumed1 * 2, 1024))
+	t.Assert(partial.IsNone())
+
+	// Fail-closed: oversized payload on FrameKafkaPacketInto does not mutate `out`,
+	// negative length, oversized length, and invalid offsets rejected on UnframeKafkaSpan.
+	let prevLen = out.Len()
+	let overErr = t.AssertErr(FrameKafkaPacketInto(payload.AsSlice(), 8, out))
+	t.Equal(overErr.kind, .LimitExceeded)
+	t.Equal(out.Len(), prevLen)
+
+	let negFrame: List[U8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	let negErr = t.AssertErr(UnframeKafkaSpan(negFrame.AsSlice(), 0, 1024))
+	t.Equal(negErr.kind, .Protocol)
+
+	let bomb: List[U8] = [0x01u8, 0x00u8, 0x00u8, 0x00u8]
+	let bombErr = t.AssertErr(UnframeKafkaSpan(bomb.AsSlice(), 0, 1024))
+	t.Equal(bombErr.kind, .LimitExceeded)
+
+	let badOff = t.AssertErr(UnframeKafkaSpan(out.AsSlice(), -1, 1024))
+	t.Equal(badOff.kind, .Protocol)
+}
+
+@Test
+fun TestKafkaDecodeRecordBatchSpansIntoParityAndAdversarial(t: ^testing.Test) {
+	// Include null key, null value, multi-header record, and >128B multi-byte varint payload.
+	let longVal = List[U8].WithCapacity(260)
+	var i: I64 = 0
+	for i < 260 {
+		longVal.Push((i * 17 + 3 & 0xFF) as U8)
+		i += 1
+	}
+	let recs: List[Record] = [
+		Record.FromStrings("k0", "v0")
+			.WithHeader("h1", "a")
+			.WithHeader("h2", "bc"),
+		Record.FromValueString("null-key-val"),
+		Record.New(.Some(StringToBytes("tombstone-key")), .None, []),
+		Record.New(
+			.Some(StringToBytes("big")),
+			.Some(longVal),
+			[RecordHeader.New("bin", .None)],
+		),
+	]
+	let batch = RecordBatch.FromRecords(recs, 1700000123456)
+	var w = WireWriter.NewWithCapacity(512)
+	// Prefix with 7 dummy bytes to verify non-zero start offset handling.
+	var p: I64 = 0
+	for p < 7 {
+		w.WriteU8(0xAAu8)
+		p += 1
+	}
+	batch.EncodeInto(var w)
+	let wire = w.Bytes()
+
+	let decoded = t.AssertOk(DecodeRecordBatchAt(wire, 7))
+	let spans: List[RecordSpan] = List[RecordSpan].WithCapacity(8)
+	let spanRes = t.AssertOk(DecodeRecordBatchSpansInto(wire.AsSlice(), 7, DEFAULT_MAX_FRAME_BYTES, spans))
+	let hdr = spanRes.0
+	t.Equal(spanRes.1, decoded.1)
+	t.Equal(hdr.baseOffset, decoded.0.baseOffset)
+	t.Equal(hdr.crc, decoded.0.crc)
+	t.Equal(hdr.recordsCount as I64, 4)
+	t.Equal(spans.Len(), 4)
+
+	// Record 0: key "k0", value "v0", 2 headers
+	t.Equal(String.FromBytes(wire.AsSlice()[spans[0].keyStart..spans[0].keyStart + spans[0].keyLen]), "k0")
+	t.Equal(String.FromBytes(wire.AsSlice()[spans[0].valueStart..spans[0].valueStart + spans[0].valueLen]), "v0")
+	t.Equal(spans[0].headersCount, 2)
+	t.Assert(spans[0].headersEnd > spans[0].headersStart)
+
+	// Record 1: null key
+	t.Equal(spans[1].keyLen, -1)
+	t.Equal(
+		String.FromBytes(wire.AsSlice()[spans[1].valueStart..spans[1].valueStart + spans[1].valueLen]),
+		"null-key-val",
+	)
+
+	// Record 2: tombstone (null value)
+	t.Equal(String.FromBytes(wire.AsSlice()[spans[2].keyStart..spans[2].keyStart + spans[2].keyLen]), "tombstone-key")
+	t.Equal(spans[2].valueLen, -1)
+
+	// Record 3: 260-byte value (multi-byte varint) + 1 null-valued header
+	t.Equal(spans[3].valueLen, 260)
+	t.Equal(spans[3].headersCount, 1)
+	t.Equal(wire[spans[3].valueStart], 3u8)
+	t.Equal(wire[spans[3].valueStart + 259], (259 * 17 + 3 & 0xFF) as U8)
+
+	// Fail-closed: CRC corruption
+	let badCrc = List[U8].WithCapacity(wire.Len())
+	badCrc.AppendSlice(wire.AsSlice())
+	badCrc[wire.Len() - 1] = badCrc[wire.Len() - 1] ^ 0xFFu8
+	let crcErr = t.AssertErr(DecodeRecordBatchSpansInto(badCrc.AsSlice(), 7, DEFAULT_MAX_FRAME_BYTES, spans))
+	t.Equal(crcErr.kind, .Protocol)
+
+	// Fail-closed: wrong magic byte
+	let badMagic = List[U8].WithCapacity(wire.Len())
+	badMagic.AppendSlice(wire.AsSlice())
+	badMagic[7 + 16] = 1u8
+	let magicErr = t.AssertErr(DecodeRecordBatchSpansInto(badMagic.AsSlice(), 7, DEFAULT_MAX_FRAME_BYTES, spans))
+	t.Equal(magicErr.kind, .Protocol)
+
+	// Fail-closed: gzip batch rejected by zero-copy span decoder
+	let gzipWire = MakeTestRecordBatch(COMPRESSION_GZIP).Encode()
+	let gzipErr = t.AssertErr(DecodeRecordBatchSpansInto(gzipWire.AsSlice(), 0, DEFAULT_MAX_FRAME_BYTES, spans))
+	t.Equal(gzipErr.kind, .Protocol)
+
+	// Fail-closed: maxFrameBytes limit enforced
+	let limErr = t.AssertErr(DecodeRecordBatchSpansInto(wire.AsSlice(), 7, 32, spans))
+	t.Equal(limErr.kind, .LimitExceeded)
+}

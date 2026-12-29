@@ -151,27 +151,34 @@ pub fun KafkaProtocol(maxFrameBytes: I64) -> smart_socket.Protocol[KafkaFrame] {
 	let limit = EffectiveKafkaLimit(maxFrameBytes)
 	smart_socket.Protocol[KafkaFrame]{
 		decode: (var buf) => {
-			let rawLenU32 = match buf.ReadU32Be() {
-				.Some(v) => v
-				.None => return .Ok(.None)
+			let avail = buf.ReadableLen()
+			if avail < 4 {
+				return .Ok(.None)
 			}
+			let hdr = buf.PeekSlice(0, 4)
+			let rawLenU32 = ((hdr[0] as U32) << 24u32) | ((hdr[1] as U32) << 16u32) |
+				((hdr[2] as U32) << 8u32) | (hdr[3] as U32)
 			if (rawLenU32 & 0x80000000u32) != 0u32 {
 				return .Err(smart_socket.SocketError.New(.Protocol, "kafka: negative wire frame length"))
 			}
-			let probed = try buf.PeekLengthField(4, false, limit)
-			match probed {
-				.None => .Ok(.None)
-				.Some(pair) => {
-					let .(bodyOff, totalLen) = pair
-					let bodySlice = buf.PeekSlice(bodyOff, totalLen)
-					let payload = List[U8].WithCapacity(bodySlice.Len())
-					if bodySlice.Len() > 0 {
-						payload.AppendSlice(bodySlice)
-					}
-					buf.Consume(totalLen)
-					.Ok(.Some(KafkaFrame{ payload: payload }))
-				}
+			let frameLen = rawLenU32 as I64
+			if frameLen > limit {
+				return .Err(smart_socket.SocketError.New(
+					.LimitExceeded,
+					"kafka: frame size " + frameLen.ToString() + " exceeds maxFrameBytes " + limit.ToString(),
+				))
 			}
+			let totalLen = 4 + frameLen
+			if avail < totalLen {
+				return .Ok(.None)
+			}
+			let bodySlice = buf.PeekSlice(4, totalLen)
+			let payload = List[U8].WithCapacity(frameLen)
+			if frameLen > 0 {
+				payload.AppendSlice(bodySlice)
+			}
+			buf.Consume(totalLen)
+			.Ok(.Some(KafkaFrame{ payload: payload }))
 		}
 		encode: (frame, var out) => {
 			let n = frame.payload.Len()

@@ -12,6 +12,7 @@ import core.cpu
 /// Reflected Castagnoli polynomial (`0x82F63B78`, RFC 3720 / iSCSI).
 pub const CRC32C_POLY: U32 = 0x82F63B78 as U32
 
+@Inline
 fun HasHwCrc32c() -> Bool {
 	(BuildTarget.ARCH == .X86_64 && cpu.Has(.Sse42)) || (BuildTarget.ARCH == .AArch64 && cpu.Has(.Crc32))
 }
@@ -223,6 +224,46 @@ fun Crc32cUpdateTable(initial: U32, data: List[U8], start: I64, end: I64) -> U32
 		i += 1
 	}
 	crc ^ (0xFFFFFFFF as U32)
+}
+
+/// Portable slicing-by-4 table implementation for CRC32C over `data`.
+fun Crc32cUpdateTableSlice(initial: U32, data: Slice[U8]) -> U32 {
+	let t0 = CRC32C_TABLE_0
+	let t1 = CRC32C_TABLE_1
+	let t2 = CRC32C_TABLE_2
+	let t3 = CRC32C_TABLE_3
+	var crc = initial ^ (0xFFFFFFFF as U32)
+	var i: I64 = 0
+	let limit = data.Len()
+	for i + 4 <= limit {
+		let word = (data[i] as U32) | ((data[i + 1] as U32) << 8) | ((data[i + 2] as U32) << 16) |
+			((data[i + 3] as U32) << 24)
+		let x = crc ^ word
+		crc = t3[(x & (0xFF as U32)) as I64] ^ t2[((x >> 8) & (0xFF as U32)) as I64] ^ t1[((x >> 16) & (0xFF as U32)) as I64] ^ t0[((x >> 24) & (0xFF as U32)) as I64]
+		i += 4
+	}
+	for i < limit {
+		let idx = ((crc ^ (data[i] as U32)) & (0xFF as U32)) as I64
+		crc = (crc >> 8) ^ t0[idx]
+		i += 1
+	}
+	crc ^ (0xFFFFFFFF as U32)
+}
+
+/// Incrementally updates a CRC32C checksum over `data` without copying.
+pub fun Crc32cUpdateSlice(initial: U32, data: Slice[U8]) -> U32 {
+	if data.Len() == 0 {
+		return initial
+	}
+	if HasHwCrc32c() {
+		return cpu.Crc32cSlice(initial, data)
+	}
+	Crc32cUpdateTableSlice(initial, data)
+}
+
+/// Computes the CRC32C (Castagnoli) checksum over a raw byte slice `data`.
+pub fun Crc32cSlice(data: Slice[U8]) -> U32 {
+	Crc32cUpdateSlice(0 as U32, data)
 }
 
 /// Incrementally updates a CRC32C checksum over `data[start..end]` using

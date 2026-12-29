@@ -86,6 +86,8 @@ pub fun SliceBytes(buf: List[U8], start: I64, end: I64) -> List[U8] {
 }
 
 /// Returns the encoded byte length of an unsigned 32-bit base-128 varint.
+@Inline
+@NoGC
 pub fun Uvarint32Len(value: U32) -> I64 {
 	if value < 0x80 as U32 {
 		return 1
@@ -103,6 +105,8 @@ pub fun Uvarint32Len(value: U32) -> I64 {
 }
 
 /// Returns the encoded byte length of an unsigned 64-bit base-128 varint.
+@Inline
+@NoGC
 pub fun Uvarint64Len(value: U64) -> I64 {
 	if value < 0x80 as U64 {
 		return 1
@@ -135,6 +139,8 @@ pub fun Uvarint64Len(value: U64) -> I64 {
 }
 
 /// Returns the encoded byte length of a ZigZag-encoded signed 32-bit varint.
+@Inline
+@NoGC
 pub fun VarintLen(value: I32) -> I64 {
 	if value >= -64 as I32 && value < 64 as I32 {
 		return 1
@@ -143,6 +149,8 @@ pub fun VarintLen(value: I32) -> I64 {
 }
 
 /// Returns the encoded byte length of a ZigZag-encoded signed 64-bit varint.
+@Inline
+@NoGC
 pub fun VarlongLen(value: I64) -> I64 {
 	if value >= -64 && value < 64 {
 		return 1
@@ -153,6 +161,8 @@ pub fun VarlongLen(value: I64) -> I64 {
 // --- ZigZag Helpers (Overflow-Free Across Full I32 / I64 Ranges) ---
 
 /// ZigZag-encodes a signed 32-bit integer into an unsigned 32-bit integer.
+@Inline
+@NoGC
 pub fun ZigZagEncode32(v: I32) -> U32 {
 	if v >= 0 as I32 {
 		(v as U32) << 1
@@ -163,6 +173,8 @@ pub fun ZigZagEncode32(v: I32) -> U32 {
 }
 
 /// ZigZag-decodes an unsigned 32-bit integer back into a signed 32-bit integer.
+@Inline
+@NoGC
 pub fun ZigZagDecode32(u: U32) -> I32 {
 	let mag = (u >> 1) as I32
 	if (u & (1 as U32)) == 0 as U32 {
@@ -173,6 +185,8 @@ pub fun ZigZagDecode32(u: U32) -> I32 {
 }
 
 /// ZigZag-encodes a signed 64-bit integer into an unsigned 64-bit integer.
+@Inline
+@NoGC
 pub fun ZigZagEncode64(v: I64) -> U64 {
 	if v >= 0 {
 		(v as U64) << 1
@@ -183,6 +197,8 @@ pub fun ZigZagEncode64(v: I64) -> U64 {
 }
 
 /// ZigZag-decodes an unsigned 64-bit integer back into a signed 64-bit integer.
+@Inline
+@NoGC
 pub fun ZigZagDecode64(u: U64) -> I64 {
 	let mag = (u >> 1) as I64
 	if (u & (1 as U64)) == 0 as U64 {
@@ -248,6 +264,11 @@ def WireWriter {
 		let payloadLen = self.buf.Len() - 4
 		self.PutI32At(0, payloadLen as I32)
 		self.buf
+	}
+
+	/// Clears the underlying buffer while retaining its allocated capacity for reuse.
+	pub fun Reset(var self) {
+		self.buf.Clear()
 	}
 
 	/// Returns the current number of bytes written.
@@ -332,6 +353,13 @@ def WireWriter {
 		self.buf.Push((u & (0xFF as U64)) as U8)
 	}
 
+	/// Appends a raw byte slice without any length prefix.
+	pub fun WriteRawSlice(var self, s: Slice[U8]) {
+		if s.Len() > 0 {
+			self.buf.AppendSlice(s)
+		}
+	}
+
 	/// Appends raw bytes without any length prefix.
 	pub fun WriteRawBytes(var self, src: List[U8]) {
 		AppendBytesRange(self.buf, src, 0, src.Len())
@@ -350,6 +378,10 @@ def WireWriter {
 	/// Appends an unsigned 32-bit base-128 varint (`UNSIGNED_VARINT`).
 
 	pub fun WriteUvarint32(var self, value: U32) {
+		if value < 0x80 as U32 {
+			self.buf.Push(value as U8)
+			return
+		}
 		var v = value
 		for (v & (0xFFFFFF80 as U32)) != 0 as U32 {
 			self.buf.Push(((v & (0x7F as U32)) | (0x80 as U32)) as U8)
@@ -361,6 +393,10 @@ def WireWriter {
 	/// Appends an unsigned 64-bit base-128 varint.
 
 	pub fun WriteUvarint64(var self, value: U64) {
+		if value < 0x80 as U64 {
+			self.buf.Push(value as U8)
+			return
+		}
 		var v = value
 		for v >= 0x80 as U64 {
 			self.buf.Push(((v & (0x7F as U64)) | (0x80 as U64)) as U8)

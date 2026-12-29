@@ -60,8 +60,9 @@ pub fun DecodeRecordBatchesWithMaxFrameBytes(buf: List[U8], maxFrameBytes: I64) 
 			// Partial trailing batch header truncated by broker max_bytes.
 			break
 		}
-		var peek = WireReader.FromRange(buf, pos + 8, pos + 12)
-		let batchLen = try peek.ReadI32() as I64
+		let rawLen = ((buf[pos + 8] as U32) << 24u32) | ((buf[pos + 9] as U32) << 16u32) |
+			((buf[pos + 10] as U32) << 8u32) | (buf[pos + 11] as U32)
+		let batchLen = rawLen as I32 as I64
 		if batchLen < 49 {
 			return .Err(KafkaError.Codec("kafka record batch: invalid batchLength " + batchLen.ToString()))
 		}
