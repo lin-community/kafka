@@ -386,3 +386,80 @@ fun BenchSmartKafkaReadBufferDecodeAndSharedBytes(b: ^testing.Bench) {
 		}
 	}
 }
+
+@Test
+fun TestKafkaVectoredWrite48KiB(t: ^testing.Test) {
+	let bodyLen: I64 = 49_152
+	let hdrBytes: List[U8] = [0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 9u8]
+	let bodyBytes = List[U8].WithCapacity(bodyLen)
+	var i: I64 = 0
+	for i < bodyLen {
+		bodyBytes.Push((i * 19 + 5 & 0xFF) as U8)
+		i += 1
+	}
+	let expectedPayload = List[U8].WithCapacity(hdrBytes.Len() + bodyLen)
+	expectedPayload.AppendSlice(hdrBytes.AsSlice())
+	expectedPayload.AppendSlice(bodyBytes.AsSlice())
+	let expectedWire = t.AssertOk(FrameKafkaPacketWithLimit(expectedPayload, DEFAULT_MAX_FRAME_BYTES))
+
+	let gotCh = Channel[KafkaFrame].New(4)
+	let proc = smart_socket.MessageProcessor[KafkaFrame].FromHandler { sess, frame =>
+		_ = gotCh.TrySend(frame)
+		_ = sess.WriteShared(t.AssertOk(EncodeKafkaSharedFrame(hdrBytes.AsSlice(), DEFAULT_MAX_FRAME_BYTES)))
+	}
+	var srv = SmartKafkaServer.New(SmartTransportOptions.Default(), proc)
+	let port = t.AssertOk(srv.Start("127.0.0.1", 0u16))
+	defer {
+		srv.Shutdown()
+	}
+
+	var cli = SmartKafkaClient.New(SmartTransportOptions.Default(), 4)
+	t.AssertOk(cli.Connect("127.0.0.1:" + port.ToString()))
+	defer {
+		cli.Close()
+	}
+	let sess = match cli.Session() {
+		.Some(s) => s
+		.None => {
+			t.Fail("expected connected session")
+			return
+		}
+	}
+	var hCopy = List[U8].WithCapacity(hdrBytes.Len())
+	hCopy.AppendSlice(hdrBytes.AsSlice())
+	var bCopy = List[U8].WithCapacity(bodyBytes.Len())
+	bCopy.AppendSlice(bodyBytes.AsSlice())
+	t.AssertOk(WriteKafkaProduceVectored(sess, var hCopy, var bCopy, DEFAULT_MAX_FRAME_BYTES))
+	t.AssertOk(cli.Flush(5000))
+
+	let frame1 = match gotCh.RecvTimeoutMs(5000) {
+		.Ok(f) => f
+		.Empty => {
+			t.Fail("timed out waiting for vectored produce frame")
+			return
+		}
+		.Closed => {
+			t.Fail("channel closed")
+			return
+		}
+	}
+	let wire1 = t.AssertOk(frame1.EncodeFramed(DEFAULT_MAX_FRAME_BYTES))
+	t.Assert(wire1.AsSlice() == expectedWire.AsSlice(), "WriteKafkaProduceVectored byte mismatch")
+
+	var ownedCopy = List[U8].WithCapacity(expectedPayload.Len())
+	ownedCopy.AppendSlice(expectedPayload.AsSlice())
+	t.AssertOk(cli.SendPayloadOwnedVectored(var ownedCopy))
+	t.AssertOk(cli.Flush(5000))
+	let frame2 = match gotCh.RecvTimeoutMs(5000) {
+		.Ok(f) => f
+		.Empty => {
+			t.Fail("timed out waiting for vectored pair frame")
+			return
+		}
+		.Closed => {
+			t.Fail("channel closed")
+			return
+		}
+	}
+	t.Assert(frame2.payload.AsSlice() == expectedPayload.AsSlice(), "SendPayloadOwnedVectored byte mismatch")
+}

@@ -238,6 +238,56 @@ pub fun EncodeKafkaSharedBatch(payloads: List[List[U8]], maxFrameBytes: I64) -> 
 	.Ok(smart_socket.SharedBytes.FromOwned(var wire))
 }
 
+/// Encodes a 4-byte big-endian Kafka frame length prefix for zero-copy vectored writes.
+pub fun EncodeKafkaLengthPrefix(payloadLen: I64) -> List[U8] {
+	let hdr = List[U8].WithCapacity(4)
+	hdr.Push(((payloadLen >> 24) & 0xFF) as U8)
+	hdr.Push(((payloadLen >> 16) & 0xFF) as U8)
+	hdr.Push(((payloadLen >> 8) & 0xFF) as U8)
+	hdr.Push((payloadLen & 0xFF) as U8)
+	hdr
+}
+
+/// Sends a Kafka frame as a zero-copy vectored `(4-byte length prefix, payload)` write
+/// via `smart_socket.Session.WriteVectoredPair` (no buffer concatenation).
+pub fun WriteKafkaVectoredPair(
+	session: smart_socket.Session,
+	var payload: List[U8],
+	maxFrameBytes: I64,
+) -> Unit ! KafkaError {
+	let n = payload.Len()
+	try ValidateKafkaFrameLength(n, maxFrameBytes)
+	var hdr = EncodeKafkaLengthPrefix(n)
+	match session.WriteVectoredPair(var hdr, var payload) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketError(e))
+	}
+}
+
+/// Sends a Kafka request header and a large trailing payload (e.g., a RecordBatch) as a
+/// zero-copy 3-segment vectored write (`[4B len, header, body]`) via `WriteVectoredSegments`.
+pub fun WriteKafkaProduceVectored(
+	session: smart_socket.Session,
+	var header: List[U8],
+	var body: List[U8],
+	maxFrameBytes: I64,
+) -> Unit ! KafkaError {
+	let n = header.Len() + body.Len()
+	try ValidateKafkaFrameLength(n, maxFrameBytes)
+	var segs: List[smart_socket.WriteSegment] = List[smart_socket.WriteSegment].WithCapacity(3)
+	segs.Push(.Owned(EncodeKafkaLengthPrefix(n)))
+	if header.Len() > 0 {
+		segs.Push(.Owned(header))
+	}
+	if body.Len() > 0 {
+		segs.Push(.Owned(body))
+	}
+	match session.WriteVectoredSegments(var segs) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketError(e))
+	}
+}
+
 /// Enqueues a pre-encoded `SharedBytes` Kafka frame or batch onto `session` with zero payload copy.
 pub fun WriteKafkaShared(session: smart_socket.Session, shared: smart_socket.SharedBytes) -> Unit ! KafkaError {
 	match session.WriteShared(shared) {
@@ -464,26 +514,32 @@ def SmartKafkaClient {
 		self.session
 	}
 
-	/// Encodes and sends a single unframed Kafka payload via zero-copy `WriteOwned`.
+	/// Encodes and sends a single unframed Kafka payload via zero-copy `WriteVectoredPair`
+	/// (4-byte length prefix + payload without concatenation).
 	pub fun SendPayload(self, payload: Slice[U8]) -> Unit ! KafkaError {
 		let sess = match self.session {
 			.Some(s) => s
 			.None => return .Err(KafkaError.New(.Closed, "kafka smart-client not connected"))
 		}
 		try ValidateKafkaFrameLength(payload.Len(), self.maxFrameBytes)
-		var wire = List[U8].WithCapacity(4 + payload.Len())
-		let n = payload.Len()
-		wire.Push(((n >> 24) & 0xFF) as U8)
-		wire.Push(((n >> 16) & 0xFF) as U8)
-		wire.Push(((n >> 8) & 0xFF) as U8)
-		wire.Push((n & 0xFF) as U8)
-		if n > 0 {
-			wire.AppendSlice(payload)
+		var hdr = EncodeKafkaLengthPrefix(payload.Len())
+		var body = List[U8].WithCapacity(payload.Len())
+		if payload.Len() > 0 {
+			body.AppendSlice(payload)
 		}
-		match sess.WriteOwned(var wire) {
+		match sess.WriteVectoredPair(var hdr, var body) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(MapSocketError(e))
 		}
+	}
+
+	/// Takes ownership of `payload` and sends it framed via zero-copy `WriteVectoredPair`.
+	pub fun SendPayloadOwnedVectored(self, var payload: List[U8]) -> Unit ! KafkaError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(KafkaError.New(.Closed, "kafka smart-client not connected"))
+		}
+		WriteKafkaVectoredPair(sess, var payload, self.maxFrameBytes)
 	}
 
 	/// Enqueues a pre-encoded `SharedBytes` Kafka frame or coalesced batch with zero payload copy.

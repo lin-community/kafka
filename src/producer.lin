@@ -75,6 +75,27 @@ fun SendAllKafka(var transport: Transport, bytes: List[U8]) -> Unit ! KafkaError
 	}
 }
 
+/// Sends a Kafka wire frame `(head, body)` prefixed by its 4-byte BE length using
+/// zero-copy vectored I/O (`writev` on plain TCP, sequential fallback on TLS).
+pub fun SendKafkaFramedPair(
+	var transport: Transport,
+	head: Slice[U8],
+	body: Slice[U8],
+	maxFrameBytes: I64,
+) -> Unit ! KafkaError {
+	let total = head.Len() + body.Len()
+	try ValidateKafkaFrameLength(total, maxFrameBytes)
+	let lenHdr: Array[U8, 4] = [
+		((total >> 24) & 0xFF) as U8, ((total >> 16) & 0xFF) as U8, ((total >> 8) & 0xFF) as U8,
+		(total & 0xFF) as U8,
+	]
+	let bufs: Array[Slice[U8], 3] = [lenHdr.AsSlice(), head, body]
+	match transport.WriteVectored(bufs[0..3]) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(KafkaError.Transport("kafka: vectored tcp send failed: " + e.ToString()))
+	}
+}
+
 fun DialTlsTransport(tcp: net.TcpStream, config: KafkaConfig) -> Transport ! KafkaError {
 	let verifyName = if config.serverName.Len() > 0 {
 		config.serverName
