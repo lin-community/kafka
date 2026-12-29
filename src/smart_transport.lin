@@ -1,0 +1,549 @@
+//! Target-gated (`BuildTarget.HAS_NET`) `smart-socket` high-performance transport & framing
+//! adapter for Apache Kafka wire frames.
+//!
+//! Provides:
+//! - `KafkaProtocol(maxFrameBytes)` implementing `smart_socket.Protocol[KafkaFrame]` with
+//!   zero-copy `ReadBuffer` length-field probing and fail-fast frame limit checks.
+//! - Immutable `SharedBytes` zero-copy frame/batch publish and multi-session fan-out helpers.
+//! - Idle heartbeat (`KafkaHeartbeatPlugin`) and bounded backpressure configuration hooks.
+//! - Optional TLS 1.3 `CustomTransport` hooks (`WrapTlsCustomTransport`, `WithKafkaTlsServer`).
+//! - Loopback-ready `SmartKafkaServer` and `SmartKafkaClient` wrappers on `smart_socket`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import smart_socket
+import std.net
+import std.time
+import tls
+
+/// Raw Apache Kafka wire frame payload (excluding the 4-byte big-endian length prefix).
+pub struct KafkaFrame {
+	pub payload: List[U8]
+}
+
+def KafkaFrame {
+	/// Wraps `payload` as a `KafkaFrame`.
+	pub fun New(payload: List[U8]) -> KafkaFrame {
+		KafkaFrame{ payload: payload }
+	}
+
+	/// Copies `data` into a `KafkaFrame`.
+	pub fun FromSlice(data: Slice[U8]) -> KafkaFrame {
+		let out = List[U8].WithCapacity(data.Len())
+		if data.Len() > 0 {
+			out.AppendSlice(data)
+		}
+		KafkaFrame{ payload: out }
+	}
+
+	/// Peeks the leading 4-byte big-endian `INT32` correlation ID (response header) if present.
+	pub fun CorrelationId(self) -> ?I32 {
+		if self.payload.Len() < 4 {
+			return .None
+		}
+		let v = ((self.payload[0] as U32) << 24u32) | ((self.payload[1] as U32) << 16u32) |
+			((self.payload[2] as U32) << 8u32) | (self.payload[3] as U32)
+		.Some(v as I32)
+	}
+
+	/// Encodes this frame with its 4-byte big-endian length prefix into an owned byte buffer.
+	pub fun EncodeFramed(self, maxFrameBytes: I64) -> List[U8] ! KafkaError {
+		FrameKafkaPacketWithLimit(self.payload, maxFrameBytes)
+	}
+
+	/// Encodes this frame once into an immutable `smart_socket.SharedBytes` for zero-copy writes.
+	pub fun ToSharedBytes(self, maxFrameBytes: I64) -> smart_socket.SharedBytes ! KafkaError {
+		EncodeKafkaSharedFrame(self.payload.AsSlice(), maxFrameBytes)
+	}
+}
+
+/// Configuration options for `SmartKafkaServer` and `SmartKafkaClient`.
+pub struct SmartTransportOptions {
+	pub maxFrameBytes: I64 = DEFAULT_MAX_FRAME_BYTES
+	pub readBufferBytes: I64 = 16_384
+	pub maxReadBufferBytes: I64 = 4_194_304
+	pub writeQueueCap: I64 = 256
+	pub writeBatchMaxBytes: I64 = 65_536
+	pub maxSessions: I64 = 10_000
+	pub readIdleMs: I64 = 0
+	pub writeIdleMs: I64 = 0
+	pub idleScanMs: I64 = 0
+	pub backpressure: smart_socket.BackpressurePolicy = .Block
+	pub noDelay: Bool = true
+}
+
+def SmartTransportOptions {
+	/// Returns default high-throughput Kafka `smart-socket` transport options.
+	pub fun Default() -> SmartTransportOptions {
+		SmartTransportOptions{}
+	}
+
+	/// Returns a copy configured with bounded outbound queue backpressure settings.
+	pub fun WithBackpressure(
+		self,
+		queueCap: I64,
+		batchMaxBytes: I64,
+		policy: smart_socket.BackpressurePolicy,
+	) -> SmartTransportOptions {
+		var next = self
+		next.writeQueueCap = queueCap
+		next.writeBatchMaxBytes = batchMaxBytes
+		next.backpressure = policy
+		next
+	}
+
+	/// Returns a copy configured with idle timeout scanning for heartbeat plugins.
+	pub fun WithIdleTimeouts(self, readIdleMs: I64, writeIdleMs: I64, idleScanMs: I64) -> SmartTransportOptions {
+		var next = self
+		next.readIdleMs = readIdleMs
+		next.writeIdleMs = writeIdleMs
+		next.idleScanMs = idleScanMs
+		next
+	}
+
+	/// Converts these options into validated `smart_socket.ServerOptions`.
+	pub fun ToServerOptions(self) -> smart_socket.ServerOptions {
+		smart_socket.ServerOptions{
+			readBufferBytes: self.readBufferBytes
+			maxReadBufferBytes: self.maxReadBufferBytes
+			writeQueueCap: self.writeQueueCap
+			writeBatchMaxBytes: self.writeBatchMaxBytes
+			maxSessions: self.maxSessions
+			readIdleMs: self.readIdleMs
+			writeIdleMs: self.writeIdleMs
+			idleScanMs: self.idleScanMs
+			backpressure: self.backpressure
+			noDelay: self.noDelay
+			tlsServer: .None
+		}
+	}
+}
+
+fun EffectiveKafkaLimit(maxFrameBytes: I64) -> I64 {
+	if maxFrameBytes <= 0 {
+		DEFAULT_MAX_FRAME_BYTES
+	} else {
+		maxFrameBytes
+	}
+}
+
+fun MapSocketError(e: smart_socket.SocketError) -> KafkaError {
+	let kind: KafkaErrorKind = match e.kind {
+		.InvalidConfig => .InvalidConfig
+		.InvalidInput => .InvalidInput
+		.LimitExceeded => .LimitExceeded
+		.Protocol => .Protocol
+		.Backpressure => .Io
+		.Timeout => .Timeout
+		.Closed => .Closed
+		.Tls => .Protocol
+		.Io => .Io
+	}
+	KafkaError.New(kind, "kafka smart-socket: " + e.ToString())
+}
+
+/// Returns a `smart_socket.Protocol[KafkaFrame]` decoding Kafka 4-byte length-prefixed
+/// frames directly on `smart_socket.ReadBuffer` without intermediate frame copies.
+///
+/// Rejects negative signed 32-bit lengths with `.Protocol` and frames exceeding
+/// `maxFrameBytes` with `.LimitExceeded` before allocating any payload buffer.
+pub fun KafkaProtocol(maxFrameBytes: I64) -> smart_socket.Protocol[KafkaFrame] {
+	let limit = EffectiveKafkaLimit(maxFrameBytes)
+	smart_socket.Protocol[KafkaFrame]{
+		decode: (var buf) => {
+			let rawLenU32 = match buf.ReadU32Be() {
+				.Some(v) => v
+				.None => return .Ok(.None)
+			}
+			if (rawLenU32 & 0x80000000u32) != 0u32 {
+				return .Err(smart_socket.SocketError.New(.Protocol, "kafka: negative wire frame length"))
+			}
+			let probed = try buf.PeekLengthField(4, false, limit)
+			match probed {
+				.None => .Ok(.None)
+				.Some(pair) => {
+					let .(bodyOff, totalLen) = pair
+					let bodySlice = buf.PeekSlice(bodyOff, totalLen)
+					let payload = List[U8].WithCapacity(bodySlice.Len())
+					if bodySlice.Len() > 0 {
+						payload.AppendSlice(bodySlice)
+					}
+					buf.Consume(totalLen)
+					.Ok(.Some(KafkaFrame{ payload: payload }))
+				}
+			}
+		}
+		encode: (frame, var out) => {
+			let n = frame.payload.Len()
+			if n > limit {
+				return .Err(smart_socket.SocketError.New(
+					.LimitExceeded,
+					"kafka: frame size " + n.ToString() + " exceeds maxFrameBytes " + limit.ToString(),
+				))
+			}
+			out.Reserve(4 + n)
+			out.Push(((n >> 24) & 0xFF) as U8)
+			out.Push(((n >> 16) & 0xFF) as U8)
+			out.Push(((n >> 8) & 0xFF) as U8)
+			out.Push((n & 0xFF) as U8)
+			if n > 0 {
+				out.AppendSlice(frame.payload.AsSlice())
+			}
+			.Ok(.())
+		}
+	}
+}
+
+/// Encodes a single Kafka wire payload (prefixed by its 4-byte big-endian length) into an
+/// immutable `smart_socket.SharedBytes` for zero-copy single-frame writes and fan-out.
+pub fun EncodeKafkaSharedFrame(payload: Slice[U8], maxFrameBytes: I64) -> smart_socket.SharedBytes ! KafkaError {
+	let n = payload.Len()
+	try ValidateKafkaFrameLength(n, maxFrameBytes)
+	var wire = List[U8].WithCapacity(4 + n)
+	wire.Push(((n >> 24) & 0xFF) as U8)
+	wire.Push(((n >> 16) & 0xFF) as U8)
+	wire.Push(((n >> 8) & 0xFF) as U8)
+	wire.Push((n & 0xFF) as U8)
+	if n > 0 {
+		wire.AppendSlice(payload)
+	}
+	.Ok(smart_socket.SharedBytes.FromOwned(var wire))
+}
+
+/// Coalesces multiple unframed Kafka payloads into a single immutable `smart_socket.SharedBytes`
+/// batch so pipelined broker requests or multi-consumer broadcasts execute with zero per-session copies.
+pub fun EncodeKafkaSharedBatch(payloads: List[List[U8]], maxFrameBytes: I64) -> smart_socket.SharedBytes ! KafkaError {
+	var totalBytes: I64 = 0
+	var i: I64 = 0
+	for i < payloads.Len() {
+		let n = payloads[i].Len()
+		try ValidateKafkaFrameLength(n, maxFrameBytes)
+		totalBytes += 4 + n
+		i += 1
+	}
+	var wire = List[U8].WithCapacity(totalBytes)
+	i = 0
+	for i < payloads.Len() {
+		let p = payloads[i]
+		let n = p.Len()
+		wire.Push(((n >> 24) & 0xFF) as U8)
+		wire.Push(((n >> 16) & 0xFF) as U8)
+		wire.Push(((n >> 8) & 0xFF) as U8)
+		wire.Push((n & 0xFF) as U8)
+		if n > 0 {
+			wire.AppendSlice(p.AsSlice())
+		}
+		i += 1
+	}
+	.Ok(smart_socket.SharedBytes.FromOwned(var wire))
+}
+
+/// Enqueues a pre-encoded `SharedBytes` Kafka frame or batch onto `session` with zero payload copy.
+pub fun WriteKafkaShared(session: smart_socket.Session, shared: smart_socket.SharedBytes) -> Unit ! KafkaError {
+	match session.WriteShared(shared) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(MapSocketError(e))
+	}
+}
+
+/// Broadcasts a single immutable `SharedBytes` Kafka frame/batch across all `sessions` with zero copies.
+/// Returns the number of sessions that successfully enqueued the payload.
+pub fun BroadcastKafkaShared(sessions: List[smart_socket.Session], shared: smart_socket.SharedBytes) -> I64 {
+	var delivered: I64 = 0
+	var i: I64 = 0
+	for i < sessions.Len() {
+		match sessions[i].WriteShared(shared) {
+			.Ok(_) => {
+				delivered += 1
+			}
+			.Err(_) => {}
+		}
+		i += 1
+	}
+	delivered
+}
+
+/// Creates a `smart_socket.HeartPlugin[KafkaFrame]` that emits a pre-encoded keepalive frame
+/// (e.g., an `ApiVersions` or `Heartbeat` request in `SharedBytes`) on `ReadIdle`, and closes
+/// unresponsive peers after `timeoutMs`.
+pub fun KafkaHeartbeatPlugin(
+	intervalMs: I64,
+	timeoutMs: I64,
+	keepaliveFrame: smart_socket.SharedBytes,
+) -> smart_socket.HeartPlugin[KafkaFrame] {
+	smart_socket.HeartPlugin[KafkaFrame].New(intervalMs, timeoutMs) { sess =>
+		_ = sess.WriteShared(keepaliveFrame)
+	}
+}
+
+/// Wraps an established pure-Lin TLS 1.3 `tls.TlsStream` as a `smart_socket.CustomTransport`.
+pub fun WrapTlsCustomTransport(stream: tls.TlsStream) -> smart_socket.CustomTransport {
+	let boxStream = box stream
+	smart_socket.CustomTransport{
+		readInto: (dst, maxBytes) => {
+			match (*boxStream).ReadTyped(maxBytes) {
+				.Ok(chunk) => {
+					if chunk.Len() > 0 {
+						dst.AppendSlice(chunk.AsSlice())
+					}
+					.Ok(chunk.Len())
+				}
+				.Err(err) => match err.kind {
+					.Timeout => .Err(smart_socket.SocketError.New(.Timeout, err.ToString()))
+					.Closed => .Ok(0)
+					_ => .Err(smart_socket.SocketError.New(.Tls, err.ToString()))
+				}
+			}
+		}
+		writeAll: (data) => {
+			let copy = List[U8].WithCapacity(data.Len())
+			if data.Len() > 0 {
+				copy.AppendSlice(data)
+			}
+			match (*boxStream).WriteAllTyped(copy) {
+				.Ok(_) => .Ok(.())
+				.Err(err) => .Err(smart_socket.SocketError.New(.Tls, err.ToString()))
+			}
+		}
+		setReadTimeoutMs: (ms) => { (*boxStream).SetReadTimeout(time.Duration.FromMillis(ms)) }
+		close: () => { (*boxStream).Close() }
+	}
+}
+
+/// Wraps an existing Kafka `Transport` (`.Plain` or `.Tls`) as a `smart_socket.CustomTransport`.
+pub fun WrapKafkaTransportCustom(transport: Transport) -> smart_socket.CustomTransport {
+	let trBox = box transport
+	smart_socket.CustomTransport{
+		readInto: (dst, maxBytes) => {
+			match (*trBox).ReadInto(dst, maxBytes) {
+				.Ok(n) => .Ok(n)
+				.Err(e) => {
+					if e.kind == .TimedOut || e.kind == .WouldBlock {
+						.Err(smart_socket.SocketError.New(.Timeout, e.message))
+					} else {
+						.Err(smart_socket.SocketError.New(.Io, e.message))
+					}
+				}
+			}
+		}
+		writeAll: (data) => {
+			match (*trBox).WriteAll(data) {
+				.Ok(_) => .Ok(.())
+				.Err(e) => .Err(smart_socket.SocketError.New(.Io, e.message))
+			}
+		}
+		setReadTimeoutMs: (ms) => { (*trBox).SetReadTimeoutMs(ms) }
+		close: () => { (*trBox).Close() }
+	}
+}
+
+/// Installs a pure-Lin TLS 1.3 handshake adapter onto a `smart_socket.QuickServer[KafkaFrame]`.
+pub fun WithKafkaTlsServer(
+	server: smart_socket.QuickServer[KafkaFrame],
+	cfg: tls.TlsServerConfig,
+) -> smart_socket.QuickServer[KafkaFrame] {
+	server.WithTransportAdapter { tcp =>
+		match tls.TlsServer.AcceptTyped(tcp, cfg) {
+			.Ok(ts) => .Ok(WrapTlsCustomTransport(ts))
+			.Err(err) => .Err(smart_socket.SocketError.New(.Tls, err.ToString()))
+		}
+	}
+}
+
+/// High-level Kafka wire server backed by `smart_socket.QuickServer[KafkaFrame]`.
+pub struct SmartKafkaServer {
+	inner: smart_socket.QuickServer[KafkaFrame]
+	maxFrameBytes: I64
+}
+
+def SmartKafkaServer {
+	/// Creates a `SmartKafkaServer` delivering decoded `KafkaFrame` messages to `processor`.
+	pub fun New(opts: SmartTransportOptions, processor: smart_socket.MessageProcessor[KafkaFrame]) -> SmartKafkaServer {
+		let proto = KafkaProtocol(opts.maxFrameBytes)
+		let srv = smart_socket.QuickServer[KafkaFrame]
+			.New(proto, processor)
+			.WithOptions(opts.ToServerOptions())
+		SmartKafkaServer{ inner: srv; maxFrameBytes: EffectiveKafkaLimit(opts.maxFrameBytes) }
+	}
+
+	/// Enables pure-Lin TLS 1.3 via `smart_socket.CustomTransport`.
+	pub fun WithTls(self, cfg: tls.TlsServerConfig) -> SmartKafkaServer {
+		SmartKafkaServer{
+			inner: WithKafkaTlsServer(self.inner, cfg)
+			maxFrameBytes: self.maxFrameBytes
+		}
+	}
+
+	/// Appends a `smart_socket.Plugin[KafkaFrame]` (e.g., heartbeat, monitor, or rate limiter).
+	pub fun AddPlugin(self, plugin: smart_socket.Plugin[KafkaFrame]) -> SmartKafkaServer {
+		SmartKafkaServer{
+			inner: self.inner.AddPlugin(plugin)
+			maxFrameBytes: self.maxFrameBytes
+		}
+	}
+
+	/// Attaches a `smart_socket.SessionHub` for zero-copy multi-session broadcasts.
+	pub fun WithHub(self, hub: smart_socket.SessionHub) -> SmartKafkaServer {
+		SmartKafkaServer{ inner: self.inner.WithHub(hub); maxFrameBytes: self.maxFrameBytes }
+	}
+
+	/// Binds on `host:port` (pass `0u16` for an ephemeral port) and starts accepting connections.
+	pub fun Start(var self, host: String, port: U16) -> U16 ! KafkaError {
+		match self.inner.Listen(host, port) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapSocketError(e))
+		}
+		match self.inner.Start() {
+			.Ok(_) => .Ok(self.inner.Port())
+			.Err(e) => .Err(MapSocketError(e))
+		}
+	}
+
+	/// Returns a zero-allocation snapshot of server counters.
+	pub fun Monitor(self) -> smart_socket.MonitorSnapshot {
+		self.inner.Monitor()
+	}
+
+	/// Stops accepting connections and gracefully closes active sessions.
+	pub fun Shutdown(var self) {
+		self.inner.Shutdown()
+	}
+}
+
+/// High-level Kafka frame client backed by `smart_socket.QuickClient[KafkaFrame]`.
+pub struct SmartKafkaClient {
+	client: smart_socket.QuickClient[KafkaFrame]
+	session: ?smart_socket.Session
+	rxCh: Channel[KafkaFrame]
+	maxFrameBytes: I64
+}
+
+def SmartKafkaClient {
+	/// Creates a `SmartKafkaClient` with bounded inbound frame queue capacity `rxCap`.
+	pub fun New(opts: SmartTransportOptions, rxCap: I64) -> SmartKafkaClient {
+		let cap = if rxCap > 0 { rxCap } else { 64 }
+		let rxCh = Channel[KafkaFrame].New(cap)
+		let proto = KafkaProtocol(opts.maxFrameBytes)
+		let proc = smart_socket.MessageProcessor[KafkaFrame].FromHandler { _s, frame =>
+			_ = rxCh.TrySend(frame)
+		}
+		let cli = smart_socket.QuickClient[KafkaFrame]
+			.New(proto, proc)
+			.WithOptions(opts.ToServerOptions())
+		SmartKafkaClient{
+			client: cli
+			session: .None
+			rxCh: rxCh
+			maxFrameBytes: EffectiveKafkaLimit(opts.maxFrameBytes)
+		}
+	}
+
+	/// Appends a `smart_socket.Plugin[KafkaFrame]` (e.g., `KafkaHeartbeatPlugin`).
+	pub fun AddPlugin(self, plugin: smart_socket.Plugin[KafkaFrame]) -> SmartKafkaClient {
+		SmartKafkaClient{
+			client: self.client.AddPlugin(plugin)
+			session: self.session
+			rxCh: self.rxCh
+			maxFrameBytes: self.maxFrameBytes
+		}
+	}
+
+	/// Connects to a Kafka broker address (e.g., `"127.0.0.1:9092"`).
+	pub fun Connect(var self, addr: String) -> Unit ! KafkaError {
+		match self.client.Connect(addr) {
+			.Ok(s) => {
+				self.session = .Some(s)
+				.Ok(.())
+			}
+			.Err(e) => .Err(MapSocketError(e))
+		}
+	}
+
+	/// Returns the active underlying `smart_socket.Session`, if connected.
+	pub fun Session(self) -> ?smart_socket.Session {
+		self.session
+	}
+
+	/// Encodes and sends a single unframed Kafka payload via zero-copy `WriteOwned`.
+	pub fun SendPayload(self, payload: Slice[U8]) -> Unit ! KafkaError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(KafkaError.New(.Closed, "kafka smart-client not connected"))
+		}
+		try ValidateKafkaFrameLength(payload.Len(), self.maxFrameBytes)
+		var wire = List[U8].WithCapacity(4 + payload.Len())
+		let n = payload.Len()
+		wire.Push(((n >> 24) & 0xFF) as U8)
+		wire.Push(((n >> 16) & 0xFF) as U8)
+		wire.Push(((n >> 8) & 0xFF) as U8)
+		wire.Push((n & 0xFF) as U8)
+		if n > 0 {
+			wire.AppendSlice(payload)
+		}
+		match sess.WriteOwned(var wire) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapSocketError(e))
+		}
+	}
+
+	/// Enqueues a pre-encoded `SharedBytes` Kafka frame or coalesced batch with zero payload copy.
+	pub fun SendShared(self, shared: smart_socket.SharedBytes) -> Unit ! KafkaError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(KafkaError.New(.Closed, "kafka smart-client not connected"))
+		}
+		WriteKafkaShared(sess, shared)
+	}
+
+	/// Waits until all queued outbound writes are flushed to the transport.
+	pub fun Flush(self, timeoutMs: I64) -> Unit ! KafkaError {
+		let sess = match self.session {
+			.Some(s) => s
+			.None => return .Err(KafkaError.New(.Closed, "kafka smart-client not connected"))
+		}
+		match sess.Flush(timeoutMs) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapSocketError(e))
+		}
+	}
+
+	/// Waits up to `timeoutMs` for the next decoded inbound `KafkaFrame`.
+	pub fun RecvFrame(self, timeoutMs: I64) -> KafkaFrame ! KafkaError {
+		match self.rxCh.RecvTimeoutMs(timeoutMs) {
+			.Ok(f) => .Ok(f)
+			.Empty => .Err(KafkaError.New(.Timeout, "kafka smart-client: timed out waiting for frame"))
+			.Closed => .Err(KafkaError.New(.Closed, "kafka smart-client: inbound channel closed"))
+		}
+	}
+
+	/// Closes the client immediately and joins background I/O coroutines.
+	pub fun Close(var self) {
+		self.client.Close()
+		self.session = .None
+	}
+
+	/// Drains queued writes before closing and joining background I/O coroutines.
+	pub fun CloseGraceful(var self) {
+		self.client.CloseGraceful()
+		self.session = .None
+	}
+}
+
+/// Runs a client-side `CustomTransport` (such as a verified pure-Lin TLS 1.3 `TlsStream`)
+/// through the `smart_socket` Kafka session engine until closed.
+pub fun RunKafkaCustomSession(
+	session: smart_socket.Session,
+	transport: smart_socket.CustomTransport,
+	opts: SmartTransportOptions,
+	plugins: List[smart_socket.Plugin[KafkaFrame]],
+	processor: smart_socket.MessageProcessor[KafkaFrame],
+) {
+	smart_socket.RunCustomSession[KafkaFrame](
+		session,
+		transport,
+		opts.ToServerOptions(),
+		KafkaProtocol(opts.maxFrameBytes),
+		plugins,
+		processor,
+	)
+}

@@ -7,9 +7,14 @@
 ## 环境要求
 
 - Lin `>= 0.22.0`
-- 纯 Lin 依赖：`"lin-community/tls" = ">=0.5.0"`、`"lin-community/gzip" = ">=0.3.1"`
+- 纯 Lin 依赖：`"lin-community/tls" = ">=0.5.0"`、`"lin-community/gzip" = ">=0.3.1"`、`smart_socket = { pkg = "lin-community/smart-socket", version = "^0.2.3" }`
 
 ## 核心特性
+
+- **`smart-socket ^0.2.3` 高性能传输适配器**（`src/smart_transport.lin`，`@file:When(BuildTarget.HAS_NET)`）：
+  - `KafkaProtocol(maxFrameBytes)` 实现 `smart_socket.Protocol[KafkaFrame]`，基于 `ReadBuffer` 零拷贝探测 4 字节大端帧头并在分配前拦截负长度/超限帧。
+  - 提供基于 `SharedBytes` 的零拷贝单帧/批量编码与多会话扇出广播（`EncodeKafkaSharedFrame`、`EncodeKafkaSharedBatch`、`WriteKafkaShared`、`BroadcastKafkaShared`）。
+  - 内置空闲心跳插件（`KafkaHeartbeatPlugin`）、有界背压配置（`SmartTransportOptions`）、TLS 1.3 `CustomTransport` 钩子（`WrapTlsCustomTransport`、`WithKafkaTlsServer`）及 `SmartKafkaServer` / `SmartKafkaClient`。
 
 - **100% 纯 Lin（`[pure]`）**：完全基于 Lin 标准库与纯 Lin `lin-community/tls`（TLS 1.3）、`lin-community/gzip`（RecordBatch v2 gzip 压缩）构建，无需 C / `librdkafka` FFI。
 - **SASL 认证（`PLAIN`、`SCRAM-SHA-256`、`SCRAM-SHA-512`）**：

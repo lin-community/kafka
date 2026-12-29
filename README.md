@@ -7,9 +7,14 @@ Pure-Lin Apache Kafka binary wire protocol client for the [Lin](https://github.c
 ## Requirements
 
 - Lin `>= 0.22.0`
-- Pure-Lin dependencies: `"lin-community/tls" = ">=0.5.0"`, `"lin-community/gzip" = ">=0.3.1"`
+- Pure-Lin dependencies: `"lin-community/tls" = ">=0.5.0"`, `"lin-community/gzip" = ">=0.3.1"`, `smart_socket = { pkg = "lin-community/smart-socket", version = "^0.2.3" }`
 
 ## Features
+
+- **`smart-socket ^0.2.3` High-Performance Transport Adapter** (`src/smart_transport.lin`, `@file:When(BuildTarget.HAS_NET)`):
+  - `KafkaProtocol(maxFrameBytes)` implementing `smart_socket.Protocol[KafkaFrame]` with zero-copy `ReadBuffer` length-field probing and fail-fast negative/oversize frame rejection.
+  - Zero-copy `SharedBytes` frame/batch publishing and multi-session fan-out (`EncodeKafkaSharedFrame`, `EncodeKafkaSharedBatch`, `WriteKafkaShared`, `BroadcastKafkaShared`).
+  - Idle heartbeat (`KafkaHeartbeatPlugin`), bounded backpressure options (`SmartTransportOptions`), TLS 1.3 `CustomTransport` hooks (`WrapTlsCustomTransport`, `WithKafkaTlsServer`), and loopback-ready `SmartKafkaServer` / `SmartKafkaClient`.
 
 - **100% Pure Lin (`[pure]`)**: Built strictly on Lin's standard library plus pure-Lin `lin-community/tls` (TLS 1.3) and `lin-community/gzip` (RecordBatch v2 gzip compression). No C / `librdkafka` FFI required.
 - **SASL Authentication (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`)**:

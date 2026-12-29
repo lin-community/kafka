@@ -1,0 +1,388 @@
+//! Live loopback E2E, zero-copy ReadBuffer framing, SharedBytes batch/fan-out,
+//! idle heartbeat/backpressure, TLS CustomTransport, and benchmark tests for `kafka`'s
+//! `smart-socket` adapter.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import smart_socket
+import std.net
+import std.testing
+import tls
+
+fun BuildKafkaResponsePayload(corrId: I32, tag: String) -> List[U8] {
+	var w = WireWriter.New()
+	ResponseHeader.New(corrId).EncodeTo(var w, 0 as I16)
+	w.WriteString(tag)
+	w.Bytes()
+}
+
+fun MustSocketOk(res: Unit ! smart_socket.SocketError, ctx: String) {
+	match res {
+		.Ok(_) => {}
+		.Err(e) => panic (ctx + ": " + e.ToString())
+	}
+}
+
+fun MustDecodeKafka(res: ?KafkaFrame ! smart_socket.SocketError, ctx: String) -> ?KafkaFrame {
+	match res {
+		.Ok(opt) => opt
+		.Err(e) => panic (ctx + ": " + e.ToString())
+	}
+}
+
+@Test
+fun TestSmartKafkaProtocolFramingAndLimits() {
+	let proto = KafkaProtocol(64)
+	let dec = proto.decode
+	let enc = proto.encode
+
+	let p1 = BuildKafkaResponsePayload(101 as I32, "alpha")
+	let p2 = BuildKafkaResponsePayload(102 as I32, "beta-frame")
+
+	var wire = List[U8].New()
+	MustSocketOk(enc(KafkaFrame.New(p1), var wire), "encode p1")
+	MustSocketOk(enc(KafkaFrame.New(p2), var wire), "encode p2")
+
+	// Feed split partial prefix (2 bytes) -> incomplete, cursor must stay at 0.
+	var rb = smart_socket.ReadBuffer.New(128, 1024)
+	MustSocketOk(rb.Append(wire.AsSlice()[0..2]), "append prefix")
+	let r0 = MustDecodeKafka(dec(var rb), "decode partial prefix")
+	let none0 = match r0 {
+		.None => true
+		.Some(_) => false
+	}
+	Assert(none0, "expected incomplete frame on 2-byte prefix")
+	Assert(rb.ReadPos() == 0, "cursor must not move on partial frame")
+
+	// Feed middle slice stopping mid-first-frame -> still incomplete.
+	MustSocketOk(rb.Append(wire.AsSlice()[2..6]), "append mid")
+	let r1 = MustDecodeKafka(dec(var rb), "decode mid")
+	let none1 = match r1 {
+		.None => true
+		.Some(_) => false
+	}
+	Assert(none1, "expected incomplete frame mid-payload")
+
+	// Feed remainder containing sticky end of frame 1 + entire frame 2.
+	MustSocketOk(rb.Append(wire.AsSlice()[6..wire.Len()]), "append rest")
+	let f1 = match MustDecodeKafka(dec(var rb), "decode f1") {
+		.Some(f) => f
+		.None => panic "expected first frame"
+	}
+	Assert(f1.CorrelationId() == .Some(101 as I32), "frame 1 correlationId mismatch")
+	Assert(BytesEqual(f1.payload, p1), "frame 1 payload mismatch")
+
+	let f2 = match MustDecodeKafka(dec(var rb), "decode f2") {
+		.Some(f) => f
+		.None => panic "expected second sticky frame"
+	}
+	Assert(f2.CorrelationId() == .Some(102 as I32), "frame 2 correlationId mismatch")
+	Assert(BytesEqual(f2.payload, p2), "frame 2 payload mismatch")
+	Assert(rb.ReadableLen() == 0, "buffer should be completely drained")
+
+	// Oversized frame must fail fast with LimitExceeded before payload bytes arrive.
+	var rbBig = smart_socket.ReadBuffer.New(64, 1024)
+	let bigHdr: List[U8] = [0u8, 0u8, 0u8, 100u8]
+	MustSocketOk(rbBig.Append(bigHdr.AsSlice()), "append big hdr")
+	let bigErr = match dec(var rbBig) {
+		.Err(e) => e.kind == .LimitExceeded
+		.Ok(_) => false
+	}
+	Assert(bigErr, "expected LimitExceeded for frame > maxFrameBytes")
+
+	// Negative signed 32-bit length must fail fast with Protocol error.
+	var rbNeg = smart_socket.ReadBuffer.New(64, 1024)
+	let negHdr: List[U8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	MustSocketOk(rbNeg.Append(negHdr.AsSlice()), "append neg hdr")
+	let negErr = match dec(var rbNeg) {
+		.Err(e) => e.kind == .Protocol
+		.Ok(_) => false
+	}
+	Assert(negErr, "expected Protocol error for negative Kafka length prefix")
+}
+
+@Test
+fun TestSmartKafkaLoopbackSharedBytesAndFanout() {
+	let opts = SmartTransportOptions.Default().WithBackpressure(64, 16_384, .Block)
+	let sessionsMu = Mutex[List[smart_socket.Session]].New(List[smart_socket.Session].New())
+	let reqCount = box atomic.I64.New(0)
+
+	let proc = smart_socket.MessageProcessor[KafkaFrame]{
+		process: (sess, frame) => {
+			_ = (*reqCount).FetchAdd(1)
+			let corr = match frame.CorrelationId() {
+				.Some(c) => c
+				.None => 77 as I32
+			}
+			let respPayload = BuildKafkaResponsePayload(corr, "ack")
+			match EncodeKafkaSharedFrame(respPayload.AsSlice(), opts.maxFrameBytes) {
+				.Ok(sh) => {
+					_ = sess.WriteShared(sh)
+				}
+				.Err(_) => {}
+			}
+		}
+		onStateEvent: (sess, ev) => match ev {
+			.NewSession => {
+				sessionsMu.With { list => (*list).Push(sess) }
+			}
+			_ => {}
+		}
+	}
+
+	var server = SmartKafkaServer.New(opts, proc)
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => panic ("server start failed: " + e.ToString())
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	let addr = "127.0.0.1:" + (port as I64).ToString()
+	var c1 = SmartKafkaClient.New(opts, 32)
+	var c2 = SmartKafkaClient.New(opts, 32)
+	match c1.Connect(addr) {
+		.Ok(_) => {}
+		.Err(e) => panic ("c1 connect failed: " + e.ToString())
+	}
+	match c2.Connect(addr) {
+		.Ok(_) => {}
+		.Err(e) => panic ("c2 connect failed: " + e.ToString())
+	}
+	defer {
+		c1.Close()
+		c2.Close()
+	}
+
+	// Barrier ping on c2 so server has registered both sessions in sessionsMu.
+	let barrierPayload = BuildKafkaResponsePayload(555 as I32, "ready")
+	match c2.SendPayload(barrierPayload.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => panic ("c2 barrier send failed: " + e.ToString())
+	}
+	let barrierReply = match c2.RecvFrame(2_000) {
+		.Ok(f) => f
+		.Err(e) => panic ("c2 barrier recv failed: " + e.ToString())
+	}
+	Assert(barrierReply.CorrelationId() == .Some(555 as I32), "c2 barrier corr mismatch")
+
+	// Send coalesced SharedBytes batch of 3 Kafka frames from c1.
+	let batchPayloads: List[List[U8]] = [
+		BuildKafkaResponsePayload(1 as I32, "req-1"),
+		BuildKafkaResponsePayload(2 as I32, "req-2"),
+		BuildKafkaResponsePayload(3 as I32, "req-3"),
+	]
+	let batchShared = match EncodeKafkaSharedBatch(batchPayloads, opts.maxFrameBytes) {
+		.Ok(sh) => sh
+		.Err(e) => panic ("batch encode failed: " + e.ToString())
+	}
+	match c1.SendShared(batchShared) {
+		.Ok(_) => {}
+		.Err(e) => panic ("send shared batch failed: " + e.ToString())
+	}
+	match c1.Flush(2_000) {
+		.Ok(_) => {}
+		.Err(e) => panic ("flush failed: " + e.ToString())
+	}
+
+	var i: I64 = 1
+	for i <= 3 {
+		let reply = match c1.RecvFrame(2_000) {
+			.Ok(f) => f
+			.Err(e) => panic ("recv reply failed: " + e.ToString())
+		}
+		Assert(reply.CorrelationId() == .Some(i as I32), "unexpected correlation id in batch reply")
+		i += 1
+	}
+
+	// Zero-copy BroadcastKafkaShared fan-out to both connected sessions.
+	let broadcastPayload = BuildKafkaResponsePayload(999 as I32, "fanout-event")
+	let sharedBroadcast = match EncodeKafkaSharedFrame(broadcastPayload.AsSlice(), opts.maxFrameBytes) {
+		.Ok(sh) => sh
+		.Err(e) => panic ("broadcast encode failed: " + e.ToString())
+	}
+	let snapshot = sessionsMu.With { list =>
+		let out = List[smart_socket.Session].WithCapacity((*list).Len())
+		var idx: I64 = 0
+		for idx < (*list).Len() {
+			out.Push((*list)[idx])
+			idx += 1
+		}
+		out
+	}
+	let sent = BroadcastKafkaShared(snapshot, sharedBroadcast)
+	Assert(sent >= 2, "expected broadcast to >= 2 sessions")
+
+	let b1 = match c1.RecvFrame(2_000) {
+		.Ok(f) => f
+		.Err(e) => panic ("c1 broadcast recv failed: " + e.ToString())
+	}
+	let b2 = match c2.RecvFrame(2_000) {
+		.Ok(f) => f
+		.Err(e) => panic ("c2 broadcast recv failed: " + e.ToString())
+	}
+	Assert(b1.CorrelationId() == .Some(999 as I32), "c1 fanout correlationId mismatch")
+	Assert(b2.CorrelationId() == .Some(999 as I32), "c2 fanout correlationId mismatch")
+	Assert(BytesEqual(b1.payload, broadcastPayload), "c1 fanout payload mismatch")
+	Assert(BytesEqual(b2.payload, broadcastPayload), "c2 fanout payload mismatch")
+	Assert(server.Monitor().messagesIn >= 4, "monitor should record inbound messages")
+}
+
+@Test
+fun TestSmartKafkaHeartbeatAndBackpressure() {
+	let hbPayload = BuildKafkaResponsePayload(4242 as I32, "hb")
+	let hbShared = match EncodeKafkaSharedFrame(hbPayload.AsSlice(), 4096) {
+		.Ok(sh) => sh
+		.Err(e) => panic ("hb encode failed: " + e.ToString())
+	}
+
+	// Server emits heartbeat on ReadIdle (40ms) with 15ms scan cadence.
+	let srvOpts = SmartTransportOptions.Default()
+		.WithIdleTimeouts(40, 0, 15)
+		.WithBackpressure(2, 4096, .DropNewest)
+	let hbPlugin = KafkaHeartbeatPlugin(40, 5_000, hbShared)
+
+	let proc = smart_socket.MessageProcessor[KafkaFrame].FromHandler { _s, _f =>
+		{
+		}
+	}
+	var server = SmartKafkaServer.New(srvOpts, proc).AddPlugin(hbPlugin.AsPlugin())
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => panic ("hb server start failed: " + e.ToString())
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	var cli = SmartKafkaClient.New(SmartTransportOptions.Default(), 16)
+	match cli.Connect("127.0.0.1:" + (port as I64).ToString()) {
+		.Ok(_) => {}
+		.Err(e) => panic ("hb client connect failed: " + e.ToString())
+	}
+	defer {
+		cli.Close()
+	}
+
+	// Client sits idle and must receive the ReadIdle-triggered keepalive frame from server.
+	let hbFrame = match cli.RecvFrame(2_000) {
+		.Ok(f) => f
+		.Err(e) => panic ("expected idle heartbeat frame: " + e.ToString())
+	}
+	Assert(hbFrame.CorrelationId() == .Some(4242 as I32), "heartbeat correlation id mismatch")
+
+	// Verify backpressure policy DropNewest directly on a bounded Session write queue.
+	let bpOpts = srvOpts.ToServerOptions()
+	let bpSess = smart_socket.Session.New(99, "127.0.0.1:0", false, bpOpts, .None, .None)
+	MustSocketOk(bpSess.WriteShared(hbShared), "bp write 1")
+	MustSocketOk(bpSess.WriteShared(hbShared), "bp write 2")
+	let dropped = match bpSess.WriteShared(hbShared) {
+		.Err(e) => e.kind == .Backpressure
+		.Ok(_) => false
+	}
+	Assert(dropped, "expected Backpressure error when queueCap=2 is full")
+	Assert(bpSess.DroppedWrites() == 1, "expected DroppedWrites == 1")
+}
+
+@Test
+fun TestSmartKafkaTlsCustomTransportLoopback() {
+	let srvTlsCfg = match tls.TlsServerConfig.SelfSignedEd25519Typed("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => panic ("self-signed cert failed: " + e.ToString())
+	}
+	let opts = SmartTransportOptions.Default()
+	let proc = smart_socket.MessageProcessor[KafkaFrame].FromHandler { sess, frame =>
+		match EncodeKafkaSharedFrame(frame.payload.AsSlice(), opts.maxFrameBytes) {
+			.Ok(sh) => {
+				_ = sess.WriteShared(sh)
+			}
+			.Err(_) => {}
+		}
+	}
+	var server = SmartKafkaServer.New(opts, proc).WithTls(srvTlsCfg)
+	let port = match server.Start("127.0.0.1", 0u16) {
+		.Ok(p) => p
+		.Err(e) => panic ("tls server start failed: " + e.ToString())
+	}
+	defer {
+		server.Shutdown()
+	}
+
+	var cliTlsCfg = tls.TlsClientConfig.Default()
+	cliTlsCfg.serverName = "localhost"
+	cliTlsCfg.insecureSkipVerify = true
+	let tcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => panic ("tls tcp connect failed: " + e.ToString())
+	}
+	let tlsStream = match tls.TlsClient.HandshakeTyped(tcp, "localhost", cliTlsCfg) {
+		.Ok(ts) => ts
+		.Err(e) => panic ("tls handshake failed: " + e.ToString())
+	}
+
+	let rxCh = Channel[KafkaFrame].New(8)
+	let customTr = WrapTlsCustomTransport(tlsStream)
+	let cliSess = smart_socket.Session.New(1, "127.0.0.1", true, opts.ToServerOptions(), .None, .None)
+	let cliProc = smart_socket.MessageProcessor[KafkaFrame].FromHandler { _s, frame =>
+		_ = rxCh.TrySend(frame)
+	}
+	let runner = spawn {
+		RunKafkaCustomSession(cliSess, customTr, opts, List[smart_socket.Plugin[KafkaFrame]].New(), cliProc)
+	}
+
+	let pingPayload = BuildKafkaResponsePayload(7007 as I32, "tls-kafka-ok")
+	let shared = match EncodeKafkaSharedFrame(pingPayload.AsSlice(), opts.maxFrameBytes) {
+		.Ok(sh) => sh
+		.Err(e) => panic ("encode failed: " + e.ToString())
+	}
+	match WriteKafkaShared(cliSess, shared) {
+		.Ok(_) => {}
+		.Err(e) => panic ("tls write failed: " + e.ToString())
+	}
+
+	let echoed = match rxCh.RecvTimeoutMs(3_000) {
+		.Ok(f) => f
+		_ => panic "timed out waiting for TLS Kafka echo"
+	}
+	Assert(echoed.CorrelationId() == .Some(7007 as I32), "TLS echo correlationId mismatch")
+	Assert(BytesEqual(echoed.payload, pingPayload), "TLS echo payload mismatch")
+	cliSess.Close(true)
+	_ = runner.Join()
+}
+
+@Bench
+fun BenchSmartKafkaReadBufferDecodeAndSharedBytes(b: ^testing.Bench) {
+	let proto = KafkaProtocol(DEFAULT_MAX_FRAME_BYTES)
+	let dec = proto.decode
+	let payload = BuildKafkaResponsePayload(1234 as I32, "benchmark-record-batch-payload-0123456789abcdef")
+	let shared = match EncodeKafkaSharedFrame(payload.AsSlice(), DEFAULT_MAX_FRAME_BYTES) {
+		.Ok(sh) => sh
+		.Err(_) => panic "bench encode failed"
+	}
+	let wire = shared.AsSlice()
+
+	b.Run("readbuffer_decode") { sb =>
+		sb.SetBytes(wire.Len())
+		let rb = box smart_socket.ReadBuffer.New(256, 4096)
+		sb.Iter { =>
+			(*rb).Clear()
+			_ = (*rb).Append(wire)
+			match dec(var *rb) {
+				.Ok(.Some(f)) => sb.Keep(f.payload.Len())
+				_ => sb.Keep(0)
+			}
+		}
+	}
+
+	b.Run("shared_bytes_encode") { sb =>
+		sb.SetBytes(payload.Len())
+		sb.Iter { =>
+			match EncodeKafkaSharedFrame(payload.AsSlice(), DEFAULT_MAX_FRAME_BYTES) {
+				.Ok(sh) => sb.Keep(sh.Len())
+				.Err(_) => sb.Keep(0)
+			}
+		}
+	}
+}
