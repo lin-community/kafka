@@ -1,0 +1,146 @@
+//! Multi-broker partition leader routing (`ClusterRouter`) populated from Kafka `MetadataResponse`.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+/// Identifies a single Kafka `(topic, partition)` pair.
+pub struct TopicPartition {
+	pub topic: String
+	pub partition: I32
+}
+
+def TopicPartition: Eq {
+	pub fun Eq(self, other: TopicPartition) -> Bool {
+		self.topic == other.topic && self.partition == other.partition
+	}
+}
+
+/// Connection endpoint metadata for a discovered Kafka broker node.
+pub struct BrokerEndpoint {
+	pub nodeId: I32
+	pub host: String
+	pub port: I32
+	pub rack: ?String
+}
+
+def BrokerEndpoint {
+	/// Formats this broker endpoint as `"host:port"`.
+	pub fun Addr(self) -> String {
+		if self.host.Contains(":") && !self.host.StartsWith("[") {
+			return "[" + self.host + "]:" + (self.port as I64).ToString()
+		}
+		self.host + ":" + (self.port as I64).ToString()
+	}
+}
+
+fun PartitionRouteKey(topic: String, partition: I32) -> String {
+	topic + "\0" + (partition as I64).ToString()
+}
+
+/// Multi-broker cluster metadata table mapping `(topic, partition)` to its leader `BrokerEndpoint`.
+pub struct ClusterRouter {
+	brokers: Map[I32, BrokerEndpoint]
+	leaders: Map[String, I32]
+	topicPartitions: Map[String, List[I32]]
+	controllerId: I32
+}
+
+def ClusterRouter {
+	/// Creates an empty `ClusterRouter`.
+	pub fun New() -> ClusterRouter {
+		ClusterRouter{
+			brokers: [:]
+			leaders: [:]
+			topicPartitions: [:]
+			controllerId: -1 as I32
+		}
+	}
+
+	/// Refreshes broker endpoints and partition-to-leader mappings from a `MetadataResponse`.
+	pub fun UpdateFromMetadata(var self, meta: MetadataResponse) {
+		self.controllerId = meta.controllerId
+		for b in meta.brokers {
+			self.brokers.Set(b.nodeId, BrokerEndpoint{
+				nodeId: b.nodeId
+				host: b.host
+				port: b.port
+				rack: b.rack
+			})
+		}
+		for t in meta.topics {
+			if !t.errorCode.IsOk() {
+				continue
+			}
+			let pList = List[I32].WithCapacity(t.partitions.Len())
+			for p in t.partitions {
+				pList.Push(p.partitionIndex)
+				let key = PartitionRouteKey(t.name, p.partitionIndex)
+				if p.errorCode.IsOk() && p.leaderId >= 0 as I32 {
+					self.leaders.Set(key, p.leaderId)
+				} else {
+					_ = self.leaders.Delete(key)
+				}
+			}
+			self.topicPartitions.Set(t.name, pList)
+		}
+	}
+
+	/// Returns the known broker endpoint for `nodeId`, or `.None`.
+	pub fun BrokerById(self, nodeId: I32) -> ?BrokerEndpoint {
+		self.brokers.Get(nodeId)
+	}
+
+	/// Returns the controller broker node ID reported in the last metadata update.
+	pub fun ControllerId(self) -> I32 {
+		self.controllerId
+	}
+
+	/// Returns all known partition indices for `topic`.
+	pub fun PartitionsForTopic(self, topic: String) -> List[I32] {
+		match self.topicPartitions.Get(topic) {
+			.Some(ps) => ps
+			.None => []
+		}
+	}
+
+	/// Resolves the leader `BrokerEndpoint` currently owning `(topic, partition)`.
+	pub fun LeaderFor(self, topic: String, partition: I32) -> BrokerEndpoint ! KafkaError {
+		let key = PartitionRouteKey(topic, partition)
+		let leaderId = match self.leaders.Get(key) {
+			.Some(id) => id
+			.None => return .Err(KafkaError.Protocol(
+				.UnknownTopicOrPartition,
+				"kafka router: no leader cached for " + topic + "[" + (partition as I64).ToString() + "]",
+			))
+		}
+		match self.brokers.Get(leaderId) {
+			.Some(ep) => .Ok(ep)
+			.None => .Err(KafkaError.Protocol(
+				.LeaderNotAvailable,
+				"kafka router: leader node " + (leaderId as I64).ToString() + " missing from broker table",
+			))
+		}
+	}
+
+	/// Groups a list of `TopicPartition`s by their leader broker `nodeId` for multi-broker batching.
+	pub fun GroupByLeader(self, items: List[TopicPartition]) -> Map[I32, List[TopicPartition]] ! KafkaError {
+		let grouped: Map[I32, List[TopicPartition]] = [:]
+		for tp in items {
+			let ep = try self.LeaderFor(tp.topic, tp.partition)
+			match grouped.Get(ep.nodeId) {
+				.Some(existing) => {
+					existing.Push(tp)
+					grouped.Set(ep.nodeId, existing)
+				}
+				.None => {
+					grouped.Set(ep.nodeId, [tp])
+				}
+			}
+		}
+		.Ok(grouped)
+	}
+
+	/// Evicts a cached partition leader mapping after a `NotLeaderOrFollower` / leader change error.
+	pub fun InvalidatePartition(var self, topic: String, partition: I32) {
+		_ = self.leaders.Delete(PartitionRouteKey(topic, partition))
+	}
+}

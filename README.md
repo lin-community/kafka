@@ -4,7 +4,17 @@ Pure-Lin Apache Kafka binary wire protocol client for the [Lin](https://github.c
 
 ## Features
 
-- **100% Pure Lin (`[pure]`)**: Built strictly on Lin's standard library plus the pure-Lin `lin-community/tls` package for TLS 1.3. No C / `librdkafka` FFI required.
+- **100% Pure Lin (`[pure]`)**: Built strictly on Lin's standard library plus pure-Lin `lin-community/tls` (TLS 1.3) and `lin-community/gzip` (RecordBatch v2 gzip compression). No C / `librdkafka` FFI required.
+- **SASL Authentication (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`)**:
+  - Wire codecs for `SaslHandshake` (API 17, v0–v1) and `SaslAuthenticate` (API 36, v0–v1).
+  - RFC 4616 `PLAIN` payload encoder + RFC 5802 / RFC 7677 `ScramClient` (PBKDF2-HMAC-SHA256/SHA512 + constant-time server signature verification) + live `KafkaClient.AuthenticateSasl(SaslConfig)`.
+- **Multi-Broker Leader Routing (`ClusterRouter`)**:
+  - Populates broker endpoints and `(topic, partition) -> leader` routing tables from `MetadataResponse`, with `LeaderFor`, `GroupByLeader` multi-broker request batching, and `InvalidatePartition`.
+- **Consumer Group Rebalance State Machine (`ConsumerGroupStateMachine`)**:
+  - Wire codecs for `JoinGroup` (API 11, v2), `Heartbeat` (API 12, v1), `LeaveGroup` (API 13, v1), `SyncGroup` (API 14, v1), and `ConsumerProtocolMetadata`/`Assignment`.
+  - Built-in `Range` (`AssignRange`) and `RoundRobin` (`AssignRoundRobin`) partition assignors + full `Unjoined -> CoordinatorFound -> Joined -> Synced -> RebalanceNeeded -> Left` state machine + live `KafkaClient.{JoinGroup,SyncGroup,Heartbeat,LeaveGroup}` RPCs.
+- **RecordBatch v2 Gzip Compression**:
+  - `RecordBatch.WithCompression(COMPRESSION_GZIP)` compresses/decompresses RecordBatch v2 payloads with CRC32C verification over compressed bytes and strict decompression-bomb output limits (`maxFrameBytes`).
 - **Target-Independent Binary Wire Protocol & RecordBatch v2 Codec**:
   - Length-prefixed request/response framing, `RequestHeader` v1/v2 (KIP-482), `ResponseHeader` v0/v1 (including KIP-511 `ApiVersions` v0 response header handling).
   - Big-endian binary primitives, unsigned base-128 varint, overflow-free ZigZag `VARINT` / `VARLONG`, nullable & compact strings/bytes/arrays, and KIP-482 `TAG_BUFFER` tagged fields.

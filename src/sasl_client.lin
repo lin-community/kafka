@@ -1,0 +1,131 @@
+//! Live network client methods for Kafka SASL authentication (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`)
+//! and Consumer Group rebalance RPCs (`JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`).
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.encoding
+import std.rand
+
+fun GenerateScramNonce() -> String ! KafkaError {
+	let raw = match rand.Bytes(18) {
+		.Ok(bs) => bs
+		.Err(e) => return .Err(KafkaError.Client("kafka scram: CSPRNG nonce failed: " + e.ToString()))
+	}
+	.Ok(encoding.Base64Encode(raw.AsSlice()))
+}
+
+def KafkaClient {
+	/// Performs a full Kafka SASL handshake (`SaslHandshake` v1 + `SaslAuthenticate` v1)
+	/// supporting `PLAIN`, `SCRAM-SHA-256`, and `SCRAM-SHA-512`.
+	pub fun AuthenticateSasl(var self, sasl: SaslConfig) -> Unit ! KafkaError {
+		try sasl.Validate()
+		let mechName = sasl.mechanism.WireName()
+
+		// Step 1: SaslHandshake v1
+		let hsCid = self.AllocCorrelationId()
+		let hsFrame = try EncodeSaslHandshakeRequest(
+			1 as I16,
+			hsCid,
+			.Some(self.config.clientId),
+			SaslHandshakeRequest{ mechanism: mechName },
+		)
+		let hsPayload = try self.RoundTrip(hsFrame, hsCid)
+		let hsResp = try DecodeSaslHandshakeResponse(1 as I16, hsPayload)
+		if !hsResp.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(hsResp.errorCode, "kafka sasl: SaslHandshake failed for " + mechName))
+		}
+		if !hsResp.Supports(mechName) {
+			return .Err(KafkaError.Protocol(.UnsupportedSaslMechanism, "kafka sasl: broker does not advertise " + mechName))
+		}
+
+		// Step 2: SaslAuthenticate v1
+		match sasl.mechanism {
+			.Plain => {
+				let plainBytes = try EncodeSaslPlainBytes(sasl.authzid, sasl.username, sasl.password)
+				let cid = self.AllocCorrelationId()
+				let frame = try EncodeSaslAuthenticateRequest(
+					1 as I16,
+					cid,
+					.Some(self.config.clientId),
+					SaslAuthenticateRequest{ authBytes: plainBytes },
+				)
+				let payload = try self.RoundTrip(frame, cid)
+				let resp = try DecodeSaslAuthenticateResponse(1 as I16, payload)
+				if !resp.errorCode.IsOk() {
+					let detail = resp.errorMessage ?? "SASL PLAIN authentication failed"
+					return .Err(KafkaError.Protocol(resp.errorCode, "kafka sasl: " + detail))
+				}
+				.Ok(.())
+			}
+			.ScramSha256 | .ScramSha512 => {
+				let nonce = try GenerateScramNonce()
+				var scram = try ScramClient.New(sasl.mechanism, sasl.username, sasl.password, nonce)
+
+				// Round 1: client-first -> server-first
+				let cid1 = self.AllocCorrelationId()
+				let frame1 = try EncodeSaslAuthenticateRequest(
+					1 as I16,
+					cid1,
+					.Some(self.config.clientId),
+					SaslAuthenticateRequest{ authBytes: scram.ClientFirstMessage() },
+				)
+				let payload1 = try self.RoundTrip(frame1, cid1)
+				let resp1 = try DecodeSaslAuthenticateResponse(1 as I16, payload1)
+				if !resp1.errorCode.IsOk() {
+					let detail = resp1.errorMessage ?? "SCRAM round 1 failed"
+					return .Err(KafkaError.Protocol(resp1.errorCode, "kafka sasl: " + detail))
+				}
+
+				// Round 2: client-final -> server-final
+				let clientFinal = try scram.ProcessServerFirst(resp1.authBytes)
+				let cid2 = self.AllocCorrelationId()
+				let frame2 = try EncodeSaslAuthenticateRequest(
+					1 as I16,
+					cid2,
+					.Some(self.config.clientId),
+					SaslAuthenticateRequest{ authBytes: clientFinal },
+				)
+				let payload2 = try self.RoundTrip(frame2, cid2)
+				let resp2 = try DecodeSaslAuthenticateResponse(1 as I16, payload2)
+				if !resp2.errorCode.IsOk() {
+					let detail = resp2.errorMessage ?? "SCRAM round 2 failed"
+					return .Err(KafkaError.Protocol(resp2.errorCode, "kafka sasl: " + detail))
+				}
+				try scram.VerifyServerFinal(resp2.authBytes)
+				.Ok(.())
+			}
+		}
+	}
+
+	/// Sends a `JoinGroup` v2 request and decodes the broker's response.
+	pub fun JoinGroup(var self, req: JoinGroupRequest) -> JoinGroupResponse ! KafkaError {
+		let cid = self.AllocCorrelationId()
+		let frame = try EncodeJoinGroupRequest(cid, .Some(self.config.clientId), req)
+		let payload = try self.RoundTrip(frame, cid)
+		DecodeJoinGroupResponse(payload)
+	}
+
+	/// Sends a `SyncGroup` v1 request and decodes the broker's response.
+	pub fun SyncGroup(var self, req: SyncGroupRequest) -> SyncGroupResponse ! KafkaError {
+		let cid = self.AllocCorrelationId()
+		let frame = try EncodeSyncGroupRequest(cid, .Some(self.config.clientId), req)
+		let payload = try self.RoundTrip(frame, cid)
+		DecodeSyncGroupResponse(payload)
+	}
+
+	/// Sends a `Heartbeat` v1 request and decodes the broker's response.
+	pub fun Heartbeat(var self, req: HeartbeatRequest) -> HeartbeatResponse ! KafkaError {
+		let cid = self.AllocCorrelationId()
+		let frame = try EncodeHeartbeatRequest(cid, .Some(self.config.clientId), req)
+		let payload = try self.RoundTrip(frame, cid)
+		DecodeHeartbeatResponse(payload)
+	}
+
+	/// Sends a `LeaveGroup` v1 request and decodes the broker's response.
+	pub fun LeaveGroup(var self, req: LeaveGroupRequest) -> LeaveGroupResponse ! KafkaError {
+		let cid = self.AllocCorrelationId()
+		let frame = try EncodeLeaveGroupRequest(cid, .Some(self.config.clientId), req)
+		let payload = try self.RoundTrip(frame, cid)
+		DecodeLeaveGroupResponse(payload)
+	}
+}

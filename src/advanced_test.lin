@@ -1,0 +1,452 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.encoding
+import std.testing
+
+fun BuildMockServerScramFinal(
+	useSha512: Bool,
+	password: String,
+	salt: List[U8],
+	iterations: I64,
+	clientFirstBare: String,
+	serverFirst: String,
+	clientFinalNoProof: String,
+) -> struct(List[U8], List[U8]) {
+	let salted = ScramHi(useSha512, password.Bytes(), salt.AsSlice(), iterations)
+	let clientKey = ScramHmacBytes(useSha512, salted.AsSlice(), "Client Key".Bytes())
+	let storedKey = ScramHashBytes(useSha512, clientKey.AsSlice())
+	let serverKey = ScramHmacBytes(useSha512, salted.AsSlice(), "Server Key".Bytes())
+	let authMsg = clientFirstBare + "," + serverFirst + "," + clientFinalNoProof
+	let clientSig = ScramHmacBytes(useSha512, storedKey.AsSlice(), authMsg.Bytes())
+	let expectedProof = List[U8].WithCapacity(clientKey.Len())
+	var i: I64 = 0
+	for i < clientKey.Len() {
+		expectedProof.Push(clientKey[i] ^ clientSig[i])
+		i += 1
+	}
+	let serverSig = ScramHmacBytes(useSha512, serverKey.AsSlice(), authMsg.Bytes())
+	.(expectedProof, serverSig)
+}
+
+@Test
+fun TestSaslPlainAndWireCodecs(t: ^testing.Test) {
+	// PLAIN payload encoding: authzid \0 username \0 password
+	let plain = match EncodeSaslPlainBytes("", "alice", "s3cr3t") {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("EncodeSaslPlainBytes failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(plain.Len(), 13)
+	t.Equal(plain[0], 0 as U8)
+	t.Equal(plain[6], 0 as U8)
+
+	// Reject empty credentials or NUL bytes.
+	t.Assert(EncodeSaslPlainBytes("", "", "pw").IsErr())
+	t.Assert(EncodeSaslPlainBytes("", "al\0ice", "pw").IsErr())
+
+	// SaslHandshake request/response wire codec.
+	let hsFrame = match EncodeSaslHandshakeRequest(1 as I16, 42 as I32, .Some("cli"), SaslHandshakeRequest{ mechanism: "SCRAM-SHA-256" }) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("EncodeSaslHandshakeRequest failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(hsFrame.Len() > 20)
+
+	var rw = WireWriter.New()
+	rw.WriteI32(42 as I32)
+	rw.WriteI16(0 as I16)
+	rw.WriteArrayLen(2)
+	rw.WriteString("PLAIN")
+	rw.WriteString("SCRAM-SHA-256")
+	let hsResp = match DecodeSaslHandshakeResponse(1 as I16, rw.Bytes()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("DecodeSaslHandshakeResponse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(hsResp.correlationId, 42 as I32)
+	t.Assert(hsResp.errorCode.IsOk())
+	t.Assert(hsResp.Supports("SCRAM-SHA-256"))
+	t.Assert(!hsResp.Supports("GSSAPI"))
+
+	// SaslAuthenticate v1 request/response wire codec.
+	let authFrame = match EncodeSaslAuthenticateRequest(1 as I16, 43 as I32, .Some("cli"), SaslAuthenticateRequest{ authBytes: plain }) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("EncodeSaslAuthenticateRequest failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(authFrame.Len() > 20)
+
+	var aw = WireWriter.New()
+	aw.WriteI32(43 as I32)
+	aw.WriteI16(0 as I16)
+	aw.WriteNullableString(.None)
+	aw.WriteBytes(StringToBytes("v=ok"))
+	aw.WriteI64(3600000)
+	let authResp = match DecodeSaslAuthenticateResponse(1 as I16, aw.Bytes()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("DecodeSaslAuthenticateResponse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(authResp.correlationId, 43 as I32)
+	t.Equal(authResp.sessionLifetimeMs, 3600000)
+	t.Equal(BytesToString(authResp.authBytes), "v=ok")
+}
+
+@Test
+fun TestSaslScramSha256AndSha512StateMachine(t: ^testing.Test) {
+	let mechanisms = [SaslMechanism.ScramSha256, SaslMechanism.ScramSha512]
+	let salt = StringToBytes("0123456789abcdef")
+	let saltB64 = encoding.Base64Encode(salt.AsSlice())
+	let clientNonce = "clientNonce123456"
+	let fullNonce = clientNonce + "serverSuffix99"
+
+	for mech in mechanisms {
+		let useSha512 = match mech {
+			.ScramSha512 => true
+			_ => false
+		}
+		var cli = match ScramClient.New(mech, "user=a,b", "pencil-secret", clientNonce) {
+			.Ok(c) => c
+			.Err(e) => {
+				t.Fail("ScramClient.New failed: " + e.ToString())
+				return
+			}
+		}
+		let c1 = BytesToString(cli.ClientFirstMessage())
+		t.Equal(c1, "n,,n=user=3Da=2Cb,r=" + clientNonce)
+		let c1Bare = "n=user=3Da=2Cb,r=" + clientNonce
+
+		let serverFirst = "r=" + fullNonce + ",s=" + saltB64 + ",i=4096"
+		let cFinalBytes = match cli.ProcessServerFirst(StringToBytes(serverFirst)) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail("ProcessServerFirst failed: " + e.ToString())
+				return
+			}
+		}
+		let cFinal = BytesToString(cFinalBytes)
+		let clientFinalNoProof = "c=biws,r=" + fullNonce
+		let expected = BuildMockServerScramFinal(
+			useSha512,
+			"pencil-secret",
+			salt,
+			4096,
+			c1Bare,
+			serverFirst,
+			clientFinalNoProof,
+		)
+		let expectedClientFinal = clientFinalNoProof + ",p=" + encoding.Base64Encode(expected.0.AsSlice())
+		t.Equal(cFinal, expectedClientFinal)
+
+		// Valid server-final signature passes verification.
+		let serverFinal = "v=" + encoding.Base64Encode(expected.1.AsSlice())
+		match cli.VerifyServerFinal(StringToBytes(serverFinal)) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("VerifyServerFinal failed: " + e.ToString())
+		}
+
+		// Tampered server signature MUST be rejected.
+		let badSig = List[U8].WithCapacity(expected.1.Len())
+		badSig.AppendAll(expected.1)
+		badSig[0] = badSig[0] ^ (0xFF as U8)
+		let forgedFinal = "v=" + encoding.Base64Encode(badSig.AsSlice())
+		match cli.VerifyServerFinal(StringToBytes(forgedFinal)) {
+			.Ok(_) => t.Fail("expected forged SCRAM server signature rejection")
+			.Err(e) => t.Assert(e.code == .SaslAuthenticationFailed)
+		}
+	}
+
+	// Reject weak iteration count (< 4096) or nonce mismatch.
+	var badCli = match ScramClient.New(.ScramSha256, "alice", "pw", clientNonce) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	t.Assert(badCli.ProcessServerFirst(StringToBytes("r=" + fullNonce + ",s=" + saltB64 + ",i=100")).IsErr())
+	t.Assert(badCli.ProcessServerFirst(StringToBytes("r=wrongprefix,s=" + saltB64 + ",i=4096")).IsErr())
+}
+
+@Test
+fun TestMultiBrokerClusterRouter(t: ^testing.Test) {
+	let meta = MetadataResponse{
+		correlationId: 1 as I32
+		throttleTimeMs: 0 as I32
+		brokers: [
+			BrokerMetadata{
+				nodeId: 1 as I32
+				host: "b1.kafka.local"
+				port: 9092 as I32
+				rack: .Some("az-1")
+			},
+			BrokerMetadata{
+				nodeId: 2 as I32
+				host: "b2.kafka.local"
+				port: 9092 as I32
+				rack: .Some("az-2")
+			},
+		]
+		clusterId: .Some("cluster-1")
+		controllerId: 1 as I32
+		topics: [
+			TopicMetadata{
+				errorCode: .None
+				name: "orders"
+				isInternal: false
+				partitions: [
+					PartitionMetadata{
+						errorCode: .None
+						partitionIndex: 0 as I32
+						leaderId: 1 as I32
+						leaderEpoch: 1 as I32
+						replicaNodes: [1 as I32, 2 as I32]
+						isrNodes: [1 as I32, 2 as I32]
+						offlineReplicas: []
+					},
+					PartitionMetadata{
+						errorCode: .None
+						partitionIndex: 1 as I32
+						leaderId: 2 as I32
+						leaderEpoch: 1 as I32
+						replicaNodes: [2 as I32, 1 as I32]
+						isrNodes: [2 as I32, 1 as I32]
+						offlineReplicas: []
+					},
+					PartitionMetadata{
+						errorCode: .None
+						partitionIndex: 2 as I32
+						leaderId: 1 as I32
+						leaderEpoch: 1 as I32
+						replicaNodes: [1 as I32, 2 as I32]
+						isrNodes: [1 as I32, 2 as I32]
+						offlineReplicas: []
+					},
+				]
+				topicAuthorizedOperations: 0 as I32
+			},
+		]
+		clusterAuthorizedOperations: 0 as I32
+	}
+
+	var router = ClusterRouter.New()
+	router.UpdateFromMetadata(meta)
+	t.Equal(router.ControllerId(), 1 as I32)
+	t.Equal(router.PartitionsForTopic("orders").Len(), 3)
+
+	match router.LeaderFor("orders", 0 as I32) {
+		.Ok(ep) => t.Equal(ep.Addr(), "b1.kafka.local:9092")
+		.Err(e) => t.Fail("LeaderFor 0 failed: " + e.ToString())
+	}
+	match router.LeaderFor("orders", 1 as I32) {
+		.Ok(ep) => t.Equal(ep.Addr(), "b2.kafka.local:9092")
+		.Err(e) => t.Fail("LeaderFor 1 failed: " + e.ToString())
+	}
+
+	let grouped = match router.GroupByLeader([
+		TopicPartition{ topic: "orders"; partition: 0 as I32 },
+		TopicPartition{ topic: "orders"; partition: 1 as I32 },
+		TopicPartition{ topic: "orders"; partition: 2 as I32 },
+	]) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail("GroupByLeader failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal((grouped.Get(1 as I32) ?? []).Len(), 2)
+	t.Equal((grouped.Get(2 as I32) ?? []).Len(), 1)
+
+	router.InvalidatePartition("orders", 1 as I32)
+	match router.LeaderFor("orders", 1 as I32) {
+		.Ok(_) => t.Fail("expected error after partition leader invalidation")
+		.Err(e) => t.Assert(e.code == .UnknownTopicOrPartition)
+	}
+}
+
+@Test
+fun TestConsumerGroupRebalanceStateMachineAndAssignors(t: ^testing.Test) {
+	// 1. Verify Range and RoundRobin assignors on 2 topics (3 + 2 partitions) across 2 members.
+	let subs = [
+		GroupMemberSubscription{ memberId: "m-b"; topics: ["t1", "t2"] },
+		GroupMemberSubscription{ memberId: "m-a"; topics: ["t1", "t2"] },
+	]
+	let topicParts: Map[String, List[I32]] = [:]
+	topicParts.Set("t1", [0 as I32, 1 as I32, 2 as I32])
+	topicParts.Set("t2", [0 as I32, 1 as I32])
+
+	let rangePlan = AssignRange(subs, topicParts)
+	// Sorted members: m-a gets t1:[0,1] + t2:[0] = 3; m-b gets t1:[2] + t2:[1] = 2.
+	t.Equal((rangePlan.Get("m-a") ?? []).Len(), 3)
+	t.Equal((rangePlan.Get("m-b") ?? []).Len(), 2)
+
+	let rrPlan = AssignRoundRobin(subs, topicParts)
+	// RoundRobin distributes 5 total partitions -> m-a gets 3, m-b gets 2.
+	t.Equal((rrPlan.Get("m-a") ?? []).Len(), 3)
+	t.Equal((rrPlan.Get("m-b") ?? []).Len(), 2)
+
+	// 2. Full state-machine transition: Unjoined -> CoordinatorFound -> Joined -> Synced -> RebalanceNeeded -> Left.
+	var sm = ConsumerGroupStateMachine.New("cg-orders", ["t1", "t2"], .RoundRobin)
+	t.Assert(sm.state == .Unjoined)
+	match sm.OnCoordinatorFound(FindCoordinatorResponse{
+		correlationId: 1 as I32
+		throttleTimeMs: 0 as I32
+		errorCode: .None
+		errorMessage: .None
+		nodeId: 2 as I32
+		host: "coord.local"
+		port: 9092 as I32
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("OnCoordinatorFound failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(sm.state == .CoordinatorFound)
+
+	let joinReq = sm.BuildJoinRequest()
+	let joinFrame = match EncodeJoinGroupRequest(10 as I32, .Some("cli"), joinReq) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("EncodeJoinGroupRequest failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(joinFrame.Len() > 20)
+
+	let metaA = EncodeConsumerProtocolMetadata(ConsumerProtocolMetadata{ topics: ["t1", "t2"] })
+	let metaB = EncodeConsumerProtocolMetadata(ConsumerProtocolMetadata{ topics: ["t1", "t2"] })
+	var jw = WireWriter.New()
+	jw.WriteI32(10 as I32)
+	jw.WriteI32(0 as I32)
+	jw.WriteI16(0 as I16)
+	jw.WriteI32(7 as I32)
+	jw.WriteString("roundrobin")
+	jw.WriteString("m-a")
+	jw.WriteString("m-a")
+	jw.WriteArrayLen(2)
+	jw.WriteString("m-a")
+	jw.WriteBytes(metaA)
+	jw.WriteString("m-b")
+	jw.WriteBytes(metaB)
+	let joinResp = match DecodeJoinGroupResponse(jw.Bytes()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("DecodeJoinGroupResponse failed: " + e.ToString())
+			return
+		}
+	}
+	match sm.OnJoinGroupResponse(joinResp) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("OnJoinGroupResponse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(sm.state == .Joined)
+	t.Assert(sm.isLeader)
+	t.Equal(sm.generationId, 7 as I32)
+
+	let syncReq = match sm.BuildSyncRequest(topicParts) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("BuildSyncRequest failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(syncReq.assignments.Len(), 2)
+	t.Assert(EncodeSyncGroupRequest(11 as I32, .Some("cli"), syncReq).IsOk())
+
+	// Simulate coordinator returning m-a's assignment in SyncGroupResponse.
+	var sw = WireWriter.New()
+	sw.WriteI32(11 as I32)
+	sw.WriteI32(0 as I32)
+	sw.WriteI16(0 as I16)
+	sw.WriteBytes(syncReq.assignments[0].assignment)
+	let syncResp = match DecodeSyncGroupResponse(sw.Bytes()) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("DecodeSyncGroupResponse failed: " + e.ToString())
+			return
+		}
+	}
+	match sm.OnSyncGroupResponse(syncResp) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("OnSyncGroupResponse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(sm.state == .Synced)
+	t.Equal(sm.assigned.Len(), 3)
+
+	// Heartbeat OK stays Synced; Heartbeat REBALANCE_IN_PROGRESS transitions to RebalanceNeeded.
+	let hbReq = sm.BuildHeartbeatRequest()
+	t.Assert(EncodeHeartbeatRequest(12 as I32, .Some("cli"), hbReq).IsOk())
+	t.Assert(sm.OnHeartbeatResponse(HeartbeatResponse{ correlationId: 12 as I32; throttleTimeMs: 0 as I32; errorCode: .None })
+		.IsOk())
+	t.Assert(sm.state == .Synced)
+	t.Assert(sm.OnHeartbeatResponse(HeartbeatResponse{
+		correlationId: 13 as I32
+		throttleTimeMs: 0 as I32
+		errorCode: .RebalanceInProgress
+	}).IsErr())
+	t.Assert(sm.state == .RebalanceNeeded)
+
+	// LeaveGroup transitions cleanly to Left and clears assigned partitions.
+	let leaveReq = sm.BuildLeaveRequest()
+	t.Assert(EncodeLeaveGroupRequest(14 as I32, .Some("cli"), leaveReq).IsOk())
+	t.Assert(sm.OnLeaveGroupResponse(LeaveGroupResponse{ correlationId: 14 as I32; throttleTimeMs: 0 as I32; errorCode: .None })
+		.IsOk())
+	t.Assert(sm.state == .Left)
+	t.Equal(sm.assigned.Len(), 0)
+}
+
+@Test
+fun TestRecordBatchV2GzipRoundTripAndBombCap(t: ^testing.Test) {
+	let recs: List[Record] = []
+	var i: I64 = 0
+	for i < 20 {
+		let val = "repeated-kafka-gzip-payload-segment-0123456789-" + i.ToString() + "-repeated-kafka-gzip-payload"
+		recs.Push(Record.FromStrings("k-" + i.ToString(), val).WithHeader("trace", "t-" + i.ToString()))
+		i += 1
+	}
+	let plainBatch = RecordBatch.FromRecords(recs, 1700000000000)
+	let plainWire = plainBatch.Encode()
+
+	let gzipBatch = plainBatch.WithCompression(COMPRESSION_GZIP)
+	let gzipWire = gzipBatch.Encode()
+	// Compressed batch must be strictly smaller than uncompressed batch.
+	t.Assert(gzipWire.Len() < plainWire.Len())
+
+	let decodedPair = match DecodeRecordBatchAtInternal(gzipWire, 0, DEFAULT_MAX_FRAME_BYTES) {
+		.Ok(pair) => pair
+		.Err(e) => {
+			t.Fail("DecodeRecordBatch gzip failed: " + e.ToString())
+			return
+		}
+	}
+	let decoded = decodedPair.0
+	t.Equal(decoded.CompressionType(), COMPRESSION_GZIP)
+	t.Equal(decoded.records.Len(), 20)
+	t.Equal(decoded.records[0].KeyString() ?? "", "k-0")
+	t.Equal(decoded.records[19].KeyString() ?? "", "k-19")
+	t.Equal(decoded.records[5].headers[0].ValueString() ?? "", "t-5")
+
+	// Decompression-bomb cap: setting maxFrameBytes smaller than decompressed size (but larger than compressed wire)
+	// MUST reject with KafkaErrorKind.Limit!
+	let tightLimit = gzipWire.Len() + 32
+	t.Assert(tightLimit < plainWire.Len())
+	match DecodeRecordBatchAtInternal(gzipWire, 0, tightLimit) {
+		.Ok(_) => t.Fail("expected Limit error when gzip decompressed payload exceeds cap")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded)
+	}
+}

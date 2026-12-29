@@ -1,0 +1,479 @@
+//! Kafka SASL authentication wire codecs (`SaslHandshake` API 17, `SaslAuthenticate` API 36)
+//! and pure-Lin `PLAIN`, `SCRAM-SHA-256`, and `SCRAM-SHA-512` (RFC 5802 / RFC 7677) state machines.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+import std.crypto
+import std.encoding
+import std.hash
+
+/// Kafka API key for `SaslHandshake` (v0, v1).
+pub const API_SASL_HANDSHAKE: I16 = 17 as I16
+
+/// Kafka API key for `SaslAuthenticate` (v0, v1).
+pub const API_SASL_AUTHENTICATE: I16 = 36 as I16
+
+const MIN_SCRAM_ITERATIONS: I64 = 4096
+const MAX_SCRAM_ITERATIONS: I64 = 1000000
+
+/// Supported Kafka SASL authentication mechanisms.
+pub enum SaslMechanism {
+	Plain
+	ScramSha256
+	ScramSha512
+}
+
+def SaslMechanism {
+	/// Returns the canonical Kafka SASL mechanism string (`"PLAIN"`, `"SCRAM-SHA-256"`, `"SCRAM-SHA-512"`).
+	pub fun WireName(self) -> String {
+		match self {
+			.Plain => "PLAIN"
+			.ScramSha256 => "SCRAM-SHA-256"
+			.ScramSha512 => "SCRAM-SHA-512"
+		}
+	}
+}
+
+/// SASL credentials and mechanism selection for Kafka broker authentication.
+pub struct SaslConfig {
+	pub mechanism: SaslMechanism
+	pub username: String
+	pub password: String
+	pub authzid: String = ""
+}
+
+def SaslConfig {
+	/// Creates a `PLAIN` SASL configuration.
+	pub fun Plain(username: String, password: String) -> SaslConfig {
+		SaslConfig{ mechanism: .Plain; username: username; password: password }
+	}
+
+	/// Creates a `SCRAM-SHA-256` SASL configuration.
+	pub fun ScramSha256(username: String, password: String) -> SaslConfig {
+		SaslConfig{ mechanism: .ScramSha256; username: username; password: password }
+	}
+
+	/// Creates a `SCRAM-SHA-512` SASL configuration.
+	pub fun ScramSha512(username: String, password: String) -> SaslConfig {
+		SaslConfig{ mechanism: .ScramSha512; username: username; password: password }
+	}
+
+	/// Validates credentials (rejecting empty username/password and embedded NUL bytes).
+	pub fun Validate(self) -> Unit ! KafkaError {
+		if self.username.Len() == 0 || self.password.Len() == 0 {
+			return .Err(KafkaError.Client("kafka sasl: username and password must be non-empty"))
+		}
+		if ContainsZeroByte(self.authzid) || ContainsZeroByte(self.username) || ContainsZeroByte(self.password) {
+			return .Err(KafkaError.Client("kafka sasl: NUL byte not allowed in SASL credentials"))
+		}
+		.Ok(.())
+	}
+}
+
+@NoGC
+fun ContainsZeroByte(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == 0 as U8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Encodes RFC 4616 SASL `PLAIN` initial client response: `authzid \0 username \0 password`.
+pub fun EncodeSaslPlainBytes(authzid: String, username: String, password: String) -> List[U8] ! KafkaError {
+	if username.Len() == 0 || password.Len() == 0 {
+		return .Err(KafkaError.Client("kafka sasl: PLAIN username and password must be non-empty"))
+	}
+	if ContainsZeroByte(authzid) || ContainsZeroByte(username) || ContainsZeroByte(password) {
+		return .Err(KafkaError.Client("kafka sasl: PLAIN fields must not contain NUL bytes"))
+	}
+	let out = List[U8].WithCapacity(authzid.Len() + 1 + username.Len() + 1 + password.Len())
+	out.AppendSlice(authzid.Bytes())
+	out.Push(0 as U8)
+	out.AppendSlice(username.Bytes())
+	out.Push(0 as U8)
+	out.AppendSlice(password.Bytes())
+	.Ok(out)
+}
+
+// ============================================================================
+// SaslHandshake (API Key 17, v0–v1)
+// ============================================================================
+
+/// Request payload for `SaslHandshake` (v0, v1).
+pub struct SaslHandshakeRequest {
+	pub mechanism: String
+}
+
+/// Decoded `SaslHandshake` response (v0, v1).
+pub struct SaslHandshakeResponse {
+	pub correlationId: I32
+	pub errorCode: KafkaErrorCode
+	pub mechanisms: List[String]
+}
+
+def SaslHandshakeResponse {
+	/// Returns `true` if `mech` is in the broker's enabled mechanisms list.
+	pub fun Supports(self, mech: String) -> Bool {
+		for m in self.mechanisms {
+			if m == mech {
+				return true
+			}
+		}
+		false
+	}
+}
+
+/// Encodes a framed `SaslHandshake` request (v0 or v1).
+pub fun EncodeSaslHandshakeRequest(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: SaslHandshakeRequest,
+) -> List[U8] ! KafkaError {
+	if apiVersion < 0 as I16 || apiVersion > 1 as I16 {
+		return .Err(KafkaError.Codec("kafka: unsupported SaslHandshake version " + (apiVersion as I64).ToString()))
+	}
+	var w = WireWriter.NewFramedWithCapacity(4 + 32 + req.mechanism.Len())
+	let hdr = RequestHeader.New(API_SASL_HANDSHAKE, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+	w.WriteString(req.mechanism)
+	FinishKafkaFrameWithLimit(var w, DEFAULT_MAX_FRAME_BYTES)
+}
+
+/// Decodes a `SaslHandshake` response (v0 or v1) from unframed payload bytes.
+pub fun DecodeSaslHandshakeResponse(apiVersion: I16, payload: List[U8]) -> SaslHandshakeResponse ! KafkaError {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
+	if apiVersion < 0 as I16 || apiVersion > 1 as I16 {
+		return .Err(KafkaError.Codec("kafka: unsupported SaslHandshake version " + (apiVersion as I64).ToString()))
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+	let errCode = KafkaErrorCode.FromCode(try r.ReadI16())
+	let count = try r.ReadArrayLen()
+	let mechs = List[String].WithCapacity(DecodeCapacity(count, r.Remaining(), 2))
+	var i: I64 = 0
+	for i < count {
+		mechs.Push(try r.ReadString())
+		i += 1
+	}
+	.Ok(SaslHandshakeResponse{
+		correlationId: hdr.correlationId
+		errorCode: errCode
+		mechanisms: mechs
+	})
+}
+
+// ============================================================================
+// SaslAuthenticate (API Key 36, v0–v1)
+// ============================================================================
+
+/// Request payload for `SaslAuthenticate` (v0, v1).
+pub struct SaslAuthenticateRequest {
+	pub authBytes: List[U8]
+}
+
+/// Decoded `SaslAuthenticate` response (v0, v1).
+pub struct SaslAuthenticateResponse {
+	pub correlationId: I32
+	pub errorCode: KafkaErrorCode
+	pub errorMessage: ?String
+	pub authBytes: List[U8]
+	pub sessionLifetimeMs: I64
+}
+
+/// Encodes a framed `SaslAuthenticate` request (v0 or v1).
+pub fun EncodeSaslAuthenticateRequest(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: SaslAuthenticateRequest,
+) -> List[U8] ! KafkaError {
+	if apiVersion < 0 as I16 || apiVersion > 1 as I16 {
+		return .Err(KafkaError.Codec("kafka: unsupported SaslAuthenticate version " + (apiVersion as I64).ToString()))
+	}
+	var w = WireWriter.NewFramedWithCapacity(4 + 32 + req.authBytes.Len())
+	let hdr = RequestHeader.New(API_SASL_AUTHENTICATE, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+	w.WriteBytes(req.authBytes)
+	FinishKafkaFrameWithLimit(var w, DEFAULT_MAX_FRAME_BYTES)
+}
+
+/// Decodes a `SaslAuthenticate` response (v0 or v1) from unframed payload bytes.
+pub fun DecodeSaslAuthenticateResponse(apiVersion: I16, payload: List[U8]) -> SaslAuthenticateResponse ! KafkaError {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
+	if apiVersion < 0 as I16 || apiVersion > 1 as I16 {
+		return .Err(KafkaError.Codec("kafka: unsupported SaslAuthenticate version " + (apiVersion as I64).ToString()))
+	}
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+	let errCode = KafkaErrorCode.FromCode(try r.ReadI16())
+	let errMsg = try r.ReadNullableString()
+	let authBytes = try r.ReadBytes()
+	var lifetimeMs: I64 = 0
+	if apiVersion >= 1 as I16 {
+		lifetimeMs = try r.ReadI64()
+	}
+	.Ok(SaslAuthenticateResponse{
+		correlationId: hdr.correlationId
+		errorCode: errCode
+		errorMessage: errMsg
+		authBytes: authBytes
+		sessionLifetimeMs: lifetimeMs
+	})
+}
+
+// ============================================================================
+// RFC 5802 / RFC 7677 SCRAM-SHA-256 & SCRAM-SHA-512 Client State Machine
+// ============================================================================
+
+fun ScramHashBytes(useSha512: Bool, data: Slice[U8]) -> List[U8] {
+	if useSha512 {
+		let d = crypto.Sha512(data)
+		let out = List[U8].WithCapacity(64)
+		var i: I64 = 0
+		for i < 64 {
+			out.Push(d[i])
+			i += 1
+		}
+		return out
+	}
+	let d = hash.Sha256(data)
+	let out = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		out.Push(d[i])
+		i += 1
+	}
+	out
+}
+
+fun ScramHmacBytes(useSha512: Bool, key: Slice[U8], data: Slice[U8]) -> List[U8] {
+	if useSha512 {
+		let d = crypto.HmacSha512(key, data)
+		let out = List[U8].WithCapacity(64)
+		var i: I64 = 0
+		for i < 64 {
+			out.Push(d[i])
+			i += 1
+		}
+		return out
+	}
+	let d = crypto.HmacSha256(key, data)
+	let out = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 32 {
+		out.Push(d[i])
+		i += 1
+	}
+	out
+}
+
+/// Computes PBKDF2-HMAC-SHA256 / PBKDF2-HMAC-SHA512 single-block `Hi(password, salt, iterations)`.
+pub fun ScramHi(useSha512: Bool, password: Slice[U8], salt: Slice[U8], iterations: I64) -> List[U8] {
+	let saltPlusOne = List[U8].WithCapacity(salt.Len() + 4)
+	saltPlusOne.AppendSlice(salt)
+	saltPlusOne.Push(0 as U8)
+	saltPlusOne.Push(0 as U8)
+	saltPlusOne.Push(0 as U8)
+	saltPlusOne.Push(1 as U8)
+
+	var u = ScramHmacBytes(useSha512, password, saltPlusOne.AsSlice())
+	let acc = List[U8].WithCapacity(u.Len())
+	acc.AppendSlice(u.AsSlice())
+	var iter: I64 = 1
+	for iter < iterations {
+		u = ScramHmacBytes(useSha512, password, u.AsSlice())
+		var j: I64 = 0
+		for j < acc.Len() {
+			acc[j] = acc[j] ^ u[j]
+			j += 1
+		}
+		iter += 1
+	}
+	acc
+}
+
+fun EscapeScramUsername(user: String) -> String {
+	let out = List[U8].WithCapacity(user.Len())
+	var i: I64 = 0
+	for i < user.Len() {
+		let b = user.ByteAt(i)
+		if b == b'=' {
+			out.Push(b'=')
+			out.Push(b'3')
+			out.Push(b'D')
+		} else if b == b',' {
+			out.Push(b'=')
+			out.Push(b'2')
+			out.Push(b'C')
+		} else {
+			out.Push(b)
+		}
+		i += 1
+	}
+	String.FromBytes(out)
+}
+
+fun ParseScramAttributes(msg: String) -> Map[String, String] ! KafkaError {
+	let attrs: Map[String, String] = [:]
+	let n = msg.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || msg.ByteAt(i) == b',' {
+			if i - start < 2 || msg.ByteAt(start + 1) != b'=' {
+				return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram: malformed attribute in message"))
+			}
+			let key = msg.Slice(start, start + 1)
+			let val = msg.Slice(start + 2, i)
+			attrs.Set(key, val)
+			start = i + 1
+		}
+		i += 1
+	}
+	.Ok(attrs)
+}
+
+fun ParseScramPositiveI64(s: String) -> I64 ! KafkaError {
+	if s.Len() == 0 || s.Len() > 10 {
+		return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram: invalid iteration count"))
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram: non-numeric iteration count"))
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Ok(acc)
+}
+
+/// Pure-Lin RFC 5802 / RFC 7677 SCRAM-SHA-256 and SCRAM-SHA-512 client state machine.
+pub struct ScramClient {
+	useSha512: Bool
+	username: String
+	password: String
+	clientNonce: String
+	clientFirstBare: String
+	expectedServerSig: List[U8]
+	hasServerSig: Bool
+}
+
+def ScramClient {
+	/// Initializes a SCRAM client for `SCRAM-SHA-256` or `SCRAM-SHA-512` using a caller-supplied nonce.
+	pub fun New(
+		mechanism: SaslMechanism,
+		username: String,
+		password: String,
+		clientNonce: String,
+	) -> ScramClient ! KafkaError {
+		let useSha512 = match mechanism {
+			.ScramSha256 => false
+			.ScramSha512 => true
+			.Plain => return .Err(KafkaError.Client("kafka scram: PLAIN is not a SCRAM mechanism"))
+		}
+		if username.Len() == 0 || password.Len() == 0 || clientNonce.Len() < 8 {
+			return .Err(KafkaError.Client("kafka scram: invalid username, password, or nonce"))
+		}
+		if ContainsZeroByte(username) || ContainsZeroByte(password) || clientNonce.Contains(",") {
+			return .Err(KafkaError.Client("kafka scram: forbidden character in credentials or nonce"))
+		}
+		let bare = "n=" + EscapeScramUsername(username) + ",r=" + clientNonce
+		.Ok(ScramClient{
+			useSha512: useSha512
+			username: username
+			password: password
+			clientNonce: clientNonce
+			clientFirstBare: bare
+			expectedServerSig: []
+			hasServerSig: false
+		})
+	}
+
+	/// Builds the `client-first-message` (`n,,n=<user>,r=<nonce>`).
+	pub fun ClientFirstMessage(self) -> List[U8] {
+		StringToBytes("n,," + self.clientFirstBare)
+	}
+
+	/// Processes `server-first-message`, stores expected server signature, and returns `client-final-message`.
+	pub fun ProcessServerFirst(var self, serverFirstBytes: List[U8]) -> List[U8] ! KafkaError {
+		let serverFirst = BytesToString(serverFirstBytes)
+		let attrs = try ParseScramAttributes(serverFirst)
+		let fullNonce = match attrs.Get("r") {
+			.Some(v) => v
+			.None => return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram: missing server nonce"))
+		}
+		if !fullNonce.StartsWith(self.clientNonce) || fullNonce.Len() <= self.clientNonce.Len() {
+			return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram: server nonce prefix mismatch"))
+		}
+		let saltB64 = match attrs.Get("s") {
+			.Some(v) => v
+			.None => return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram: missing salt"))
+		}
+		let salt = match encoding.Base64Decode(saltB64) {
+			.Ok(bs) => bs
+			.Err(_) => return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram: invalid base64 salt"))
+		}
+		let iterStr = match attrs.Get("i") {
+			.Some(v) => v
+			.None => return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram: missing iteration count"))
+		}
+		let iterations = try ParseScramPositiveI64(iterStr)
+		if iterations < MIN_SCRAM_ITERATIONS || iterations > MAX_SCRAM_ITERATIONS {
+			return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram: iteration count out of safe bounds"))
+		}
+
+		let saltedPassword = ScramHi(self.useSha512, self.password.Bytes(), salt.AsSlice(), iterations)
+		let clientKey = ScramHmacBytes(self.useSha512, saltedPassword.AsSlice(), "Client Key".Bytes())
+		let storedKey = ScramHashBytes(self.useSha512, clientKey.AsSlice())
+		let serverKey = ScramHmacBytes(self.useSha512, saltedPassword.AsSlice(), "Server Key".Bytes())
+
+		// GS2 header "n,," base64-encoded is "biws".
+		let clientFinalNoProof = "c=biws,r=" + fullNonce
+		let authMessage = self.clientFirstBare + "," + serverFirst + "," + clientFinalNoProof
+		let clientSig = ScramHmacBytes(self.useSha512, storedKey.AsSlice(), authMessage.Bytes())
+
+		let proof = List[U8].WithCapacity(clientKey.Len())
+		var i: I64 = 0
+		for i < clientKey.Len() {
+			proof.Push(clientKey[i] ^ clientSig[i])
+			i += 1
+		}
+		self.expectedServerSig = ScramHmacBytes(self.useSha512, serverKey.AsSlice(), authMessage.Bytes())
+		self.hasServerSig = true
+
+		let clientFinal = clientFinalNoProof + ",p=" + encoding.Base64Encode(proof.AsSlice())
+		.Ok(StringToBytes(clientFinal))
+	}
+
+	/// Verifies `server-final-message` (`v=<base64>`) in constant time, rejecting `e=<error>` or forged signatures.
+	pub fun VerifyServerFinal(self, serverFinalBytes: List[U8]) -> Unit ! KafkaError {
+		if !self.hasServerSig {
+			return .Err(KafkaError.Protocol(.IllegalSaslState, "kafka scram: ProcessServerFirst not called"))
+		}
+		let serverFinal = BytesToString(serverFinalBytes)
+		let attrs = try ParseScramAttributes(serverFinal)
+		if let .Some(errVal) = attrs.Get("e") {
+			return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram server error: " + errVal))
+		}
+		let vB64 = match attrs.Get("v") {
+			.Some(v) => v
+			.None => return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram: missing server signature"))
+		}
+		let gotSig = match encoding.Base64Decode(vB64) {
+			.Ok(bs) => bs
+			.Err(_) => return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram: invalid server signature base64"))
+		}
+		if !crypto.ConstantTimeEq(gotSig.AsSlice(), self.expectedServerSig.AsSlice()) {
+			return .Err(KafkaError.Protocol(.SaslAuthenticationFailed, "kafka scram: server signature verification failed"))
+		}
+		.Ok(.())
+	}
+}

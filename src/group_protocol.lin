@@ -1,0 +1,753 @@
+//! Kafka Consumer Group rebalance protocol codecs (`JoinGroup` API 11, `Heartbeat` API 12,
+//! `LeaveGroup` API 13, `SyncGroup` API 14), Range & Round-Robin partition assignors,
+//! and `ConsumerGroupStateMachine`.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+/// Kafka API key for `JoinGroup` (v2).
+pub const API_JOIN_GROUP: I16 = 11 as I16
+
+/// Kafka API key for `Heartbeat` (v1).
+pub const API_HEARTBEAT: I16 = 12 as I16
+
+/// Kafka API key for `LeaveGroup` (v1).
+pub const API_LEAVE_GROUP: I16 = 13 as I16
+
+/// Kafka API key for `SyncGroup` (v1).
+pub const API_SYNC_GROUP: I16 = 14 as I16
+
+// ============================================================================
+// Consumer Group Protocol Metadata & Assignment Codecs (version 0)
+// ============================================================================
+
+/// Consumer protocol subscription metadata embedded inside `JoinGroup` protocol bytes.
+pub struct ConsumerProtocolMetadata {
+	pub version: I16 = 0 as I16
+	pub topics: List[String]
+	pub userData: List[U8] = []
+}
+
+/// Per-topic partition assignment inside `ConsumerProtocolAssignment`.
+pub struct TopicPartitionAssignment {
+	pub topic: String
+	pub partitions: List[I32]
+}
+
+/// Consumer protocol assignment embedded inside `SyncGroup` assignment bytes.
+pub struct ConsumerProtocolAssignment {
+	pub version: I16 = 0 as I16
+	pub assignments: List[TopicPartitionAssignment]
+	pub userData: List[U8] = []
+}
+
+/// Encodes `ConsumerProtocolMetadata` into Kafka consumer-protocol binary format.
+pub fun EncodeConsumerProtocolMetadata(meta: ConsumerProtocolMetadata) -> List[U8] {
+	var w = WireWriter.NewWithCapacity(32 + meta.topics.Len() * 16 + meta.userData.Len())
+	w.WriteI16(meta.version)
+	w.WriteArrayLen(meta.topics.Len())
+	for t in meta.topics {
+		w.WriteString(t)
+	}
+	w.WriteBytes(meta.userData)
+	w.Bytes()
+}
+
+/// Decodes `ConsumerProtocolMetadata` from Kafka consumer-protocol binary bytes.
+pub fun DecodeConsumerProtocolMetadata(data: List[U8]) -> ConsumerProtocolMetadata ! KafkaError {
+	var r = WireReader.New(data)
+	let ver = try r.ReadI16()
+	let count = try r.ReadArrayLen()
+	let topics = List[String].WithCapacity(DecodeCapacity(count, r.Remaining(), 2))
+	var i: I64 = 0
+	for i < count {
+		topics.Push(try r.ReadString())
+		i += 1
+	}
+	let userData: List[U8] = if r.Remaining() >= 4 {
+		try r.ReadBytes()
+	} else {
+		List[U8].New()
+	}
+	.Ok(ConsumerProtocolMetadata{ version: ver; topics: topics; userData: userData })
+}
+
+/// Encodes `ConsumerProtocolAssignment` into Kafka consumer-protocol binary format.
+pub fun EncodeConsumerProtocolAssignment(assign: ConsumerProtocolAssignment) -> List[U8] {
+	var w = WireWriter.NewWithCapacity(32 + assign.assignments.Len() * 24 + assign.userData.Len())
+	w.WriteI16(assign.version)
+	w.WriteArrayLen(assign.assignments.Len())
+	for ta in assign.assignments {
+		w.WriteString(ta.topic)
+		w.WriteArrayLen(ta.partitions.Len())
+		for p in ta.partitions {
+			w.WriteI32(p)
+		}
+	}
+	w.WriteBytes(assign.userData)
+	w.Bytes()
+}
+
+/// Decodes `ConsumerProtocolAssignment` from Kafka consumer-protocol binary bytes.
+pub fun DecodeConsumerProtocolAssignment(data: List[U8]) -> ConsumerProtocolAssignment ! KafkaError {
+	if data.Len() == 0 {
+		return .Ok(ConsumerProtocolAssignment{ assignments: [] })
+	}
+	var r = WireReader.New(data)
+	let ver = try r.ReadI16()
+	let count = try r.ReadArrayLen()
+	let assigns = List[TopicPartitionAssignment].WithCapacity(DecodeCapacity(count, r.Remaining(), 6))
+	var i: I64 = 0
+	for i < count {
+		let topic = try r.ReadString()
+		let pCount = try r.ReadArrayLen()
+		let parts = List[I32].WithCapacity(DecodeCapacity(pCount, r.Remaining(), 4))
+		var pi: I64 = 0
+		for pi < pCount {
+			parts.Push(try r.ReadI32())
+			pi += 1
+		}
+		assigns.Push(TopicPartitionAssignment{ topic: topic; partitions: parts })
+		i += 1
+	}
+	let userData: List[U8] = if r.Remaining() >= 4 {
+		try r.ReadBytes()
+	} else {
+		List[U8].New()
+	}
+	.Ok(ConsumerProtocolAssignment{ version: ver; assignments: assigns; userData: userData })
+}
+
+// ============================================================================
+// JoinGroup (API 11, v2), SyncGroup (API 14, v1), Heartbeat (API 12, v1), LeaveGroup (API 13, v1)
+// ============================================================================
+
+/// Protocol entry offered in `JoinGroupRequest`.
+pub struct JoinGroupProtocol {
+	pub name: String
+	pub metadata: List[U8]
+}
+
+/// Request payload for `JoinGroup` v2.
+pub struct JoinGroupRequest {
+	pub groupId: String
+	pub sessionTimeoutMs: I32
+	pub rebalanceTimeoutMs: I32
+	pub memberId: String
+	pub protocolType: String = "consumer"
+	pub protocols: List[JoinGroupProtocol]
+}
+
+/// Member descriptor returned to the group leader in `JoinGroupResponse`.
+pub struct JoinGroupMember {
+	pub memberId: String
+	pub metadata: List[U8]
+}
+
+/// Decoded `JoinGroup` v2 response.
+pub struct JoinGroupResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub errorCode: KafkaErrorCode
+	pub generationId: I32
+	pub protocolName: String
+	pub leader: String
+	pub memberId: String
+	pub members: List[JoinGroupMember]
+}
+
+/// Encodes a framed `JoinGroup` v2 request.
+pub fun EncodeJoinGroupRequest(correlationId: I32, clientId: ?String, req: JoinGroupRequest) -> List[U8] ! KafkaError {
+	var w = WireWriter.NewFramedWithCapacity(128 + req.groupId.Len() + req.memberId.Len())
+	let hdr = RequestHeader.New(API_JOIN_GROUP, 2 as I16, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+	w.WriteString(req.groupId)
+	w.WriteI32(req.sessionTimeoutMs)
+	w.WriteI32(req.rebalanceTimeoutMs)
+	w.WriteString(req.memberId)
+	w.WriteString(req.protocolType)
+	w.WriteArrayLen(req.protocols.Len())
+	for proto in req.protocols {
+		w.WriteString(proto.name)
+		w.WriteBytes(proto.metadata)
+	}
+	FinishKafkaFrameWithLimit(var w, DEFAULT_MAX_FRAME_BYTES)
+}
+
+/// Decodes a `JoinGroup` v2 response from unframed payload bytes.
+pub fun DecodeJoinGroupResponse(payload: List[U8]) -> JoinGroupResponse ! KafkaError {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+	let throttleMs = try r.ReadI32()
+	let errCode = KafkaErrorCode.FromCode(try r.ReadI16())
+	let genId = try r.ReadI32()
+	let protoName = try r.ReadString()
+	let leader = try r.ReadString()
+	let memberId = try r.ReadString()
+	let mCount = try r.ReadArrayLen()
+	let members = List[JoinGroupMember].WithCapacity(DecodeCapacity(mCount, r.Remaining(), 6))
+	var i: I64 = 0
+	for i < mCount {
+		let mid = try r.ReadString()
+		let meta = try r.ReadBytes()
+		members.Push(JoinGroupMember{ memberId: mid; metadata: meta })
+		i += 1
+	}
+	.Ok(JoinGroupResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		errorCode: errCode
+		generationId: genId
+		protocolName: protoName
+		leader: leader
+		memberId: memberId
+		members: members
+	})
+}
+
+/// Member assignment entry sent by the group leader in `SyncGroupRequest`.
+pub struct SyncGroupAssignment {
+	pub memberId: String
+	pub assignment: List[U8]
+}
+
+/// Request payload for `SyncGroup` v1.
+pub struct SyncGroupRequest {
+	pub groupId: String
+	pub generationId: I32
+	pub memberId: String
+	pub assignments: List[SyncGroupAssignment]
+}
+
+/// Decoded `SyncGroup` v1 response.
+pub struct SyncGroupResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub errorCode: KafkaErrorCode
+	pub assignment: List[U8]
+}
+
+/// Encodes a framed `SyncGroup` v1 request.
+pub fun EncodeSyncGroupRequest(correlationId: I32, clientId: ?String, req: SyncGroupRequest) -> List[U8] ! KafkaError {
+	var w = WireWriter.NewFramedWithCapacity(128 + req.groupId.Len() + req.memberId.Len())
+	let hdr = RequestHeader.New(API_SYNC_GROUP, 1 as I16, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+	w.WriteString(req.groupId)
+	w.WriteI32(req.generationId)
+	w.WriteString(req.memberId)
+	w.WriteArrayLen(req.assignments.Len())
+	for a in req.assignments {
+		w.WriteString(a.memberId)
+		w.WriteBytes(a.assignment)
+	}
+	FinishKafkaFrameWithLimit(var w, DEFAULT_MAX_FRAME_BYTES)
+}
+
+/// Decodes a `SyncGroup` v1 response from unframed payload bytes.
+pub fun DecodeSyncGroupResponse(payload: List[U8]) -> SyncGroupResponse ! KafkaError {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+	let throttleMs = try r.ReadI32()
+	let errCode = KafkaErrorCode.FromCode(try r.ReadI16())
+	let assignment = try r.ReadBytes()
+	.Ok(SyncGroupResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		errorCode: errCode
+		assignment: assignment
+	})
+}
+
+/// Request payload for `Heartbeat` v1.
+pub struct HeartbeatRequest {
+	pub groupId: String
+	pub generationId: I32
+	pub memberId: String
+}
+
+/// Decoded `Heartbeat` v1 response.
+pub struct HeartbeatResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub errorCode: KafkaErrorCode
+}
+
+/// Encodes a framed `Heartbeat` v1 request.
+pub fun EncodeHeartbeatRequest(correlationId: I32, clientId: ?String, req: HeartbeatRequest) -> List[U8] ! KafkaError {
+	var w = WireWriter.NewFramedWithCapacity(64 + req.groupId.Len() + req.memberId.Len())
+	let hdr = RequestHeader.New(API_HEARTBEAT, 1 as I16, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+	w.WriteString(req.groupId)
+	w.WriteI32(req.generationId)
+	w.WriteString(req.memberId)
+	FinishKafkaFrameWithLimit(var w, DEFAULT_MAX_FRAME_BYTES)
+}
+
+/// Decodes a `Heartbeat` v1 response from unframed payload bytes.
+pub fun DecodeHeartbeatResponse(payload: List[U8]) -> HeartbeatResponse ! KafkaError {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+	let throttleMs = try r.ReadI32()
+	let errCode = KafkaErrorCode.FromCode(try r.ReadI16())
+	.Ok(HeartbeatResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		errorCode: errCode
+	})
+}
+
+/// Request payload for `LeaveGroup` v1.
+pub struct LeaveGroupRequest {
+	pub groupId: String
+	pub memberId: String
+}
+
+/// Decoded `LeaveGroup` v1 response.
+pub struct LeaveGroupResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub errorCode: KafkaErrorCode
+}
+
+/// Encodes a framed `LeaveGroup` v1 request.
+pub fun EncodeLeaveGroupRequest(
+	correlationId: I32,
+	clientId: ?String,
+	req: LeaveGroupRequest,
+) -> List[U8] ! KafkaError {
+	var w = WireWriter.NewFramedWithCapacity(64 + req.groupId.Len() + req.memberId.Len())
+	let hdr = RequestHeader.New(API_LEAVE_GROUP, 1 as I16, correlationId, clientId)
+	hdr.EncodeTo(var w, 1 as I16)
+	w.WriteString(req.groupId)
+	w.WriteString(req.memberId)
+	FinishKafkaFrameWithLimit(var w, DEFAULT_MAX_FRAME_BYTES)
+}
+
+/// Decodes a `LeaveGroup` v1 response from unframed payload bytes.
+pub fun DecodeLeaveGroupResponse(payload: List[U8]) -> LeaveGroupResponse ! KafkaError {
+	try ValidateKafkaMessageSize(payload, DEFAULT_MAX_FRAME_BYTES)
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, 0 as I16)
+	let throttleMs = try r.ReadI32()
+	let errCode = KafkaErrorCode.FromCode(try r.ReadI16())
+	.Ok(LeaveGroupResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		errorCode: errCode
+	})
+}
+
+// ============================================================================
+// Partition Assignors (Range & Round-Robin) + ConsumerGroupStateMachine
+// ============================================================================
+
+/// Consumer group partition assignment strategy.
+pub enum AssignorStrategy {
+	Range
+	RoundRobin
+}
+
+def AssignorStrategy {
+	/// Returns Kafka's standard assignor protocol name (`"range"` or `"roundrobin"`).
+	pub fun ProtocolName(self) -> String {
+		match self {
+			.Range => "range"
+			.RoundRobin => "roundrobin"
+		}
+	}
+}
+
+/// Decoded member subscription used as input to partition assignors.
+pub struct GroupMemberSubscription {
+	pub memberId: String
+	pub topics: List[String]
+}
+
+fun SortStrings(xs: List[String]) -> List[String] {
+	let out = List[String].WithCapacity(xs.Len())
+	out.AppendAll(xs)
+	var i: I64 = 1
+	for i < out.Len() {
+		let cur = out[i]
+		var j = i
+		for j > 0 && out[j - 1] > cur {
+			out[j] = out[j - 1]
+			j -= 1
+		}
+		out[j] = cur
+		i += 1
+	}
+	out
+}
+
+fun SortI32s(xs: List[I32]) -> List[I32] {
+	let out = List[I32].WithCapacity(xs.Len())
+	out.AppendAll(xs)
+	var i: I64 = 1
+	for i < out.Len() {
+		let cur = out[i]
+		var j = i
+		for j > 0 && out[j - 1] > cur {
+			out[j] = out[j - 1]
+			j -= 1
+		}
+		out[j] = cur
+		i += 1
+	}
+	out
+}
+
+fun MemberSubscribesTo(sub: GroupMemberSubscription, topic: String) -> Bool {
+	for t in sub.topics {
+		if t == topic {
+			return true
+		}
+	}
+	false
+}
+
+/// Computes Kafka `RangeAssignor` partition assignments across `members`.
+pub fun AssignRange(
+	members: List[GroupMemberSubscription],
+	topicPartitions: Map[String, List[I32]],
+) -> Map[String, List[TopicPartition]] {
+	let result: Map[String, List[TopicPartition]] = [:]
+	let subById: Map[String, GroupMemberSubscription] = [:]
+	let memberIds: List[String] = []
+	for m in members {
+		result.Set(m.memberId, [])
+		subById.Set(m.memberId, m)
+		memberIds.Push(m.memberId)
+	}
+	let sortedMembers = SortStrings(memberIds)
+	let topicSet: Map[String, Bool] = [:]
+	let topicsRaw: List[String] = []
+	for m in members {
+		for t in m.topics {
+			if !topicSet.Has(t) {
+				topicSet.Set(t, true)
+				topicsRaw.Push(t)
+			}
+		}
+	}
+	let sortedTopics = SortStrings(topicsRaw)
+
+	for topic in sortedTopics {
+		let rawParts = match topicPartitions.Get(topic) {
+			.Some(ps) => SortI32s(ps)
+			.None => continue
+		}
+		if rawParts.Len() == 0 {
+			continue
+		}
+		let consumers: List[String] = []
+		for mid in sortedMembers {
+			if let .Some(sub) = subById.Get(mid) {
+				if MemberSubscribesTo(sub, topic) {
+					consumers.Push(mid)
+				}
+			}
+		}
+		let nConsumers = consumers.Len()
+		if nConsumers == 0 {
+			continue
+		}
+		let nParts = rawParts.Len()
+		let base = nParts / nConsumers
+		let rem = nParts % nConsumers
+		var pCursor: I64 = 0
+		var ci: I64 = 0
+		for ci < nConsumers {
+			let take = base + (if ci < rem { 1 } else { 0 })
+			let mid = consumers[ci]
+			let assigned = result.Get(mid) ?? []
+			var k: I64 = 0
+			for k < take {
+				assigned.Push(TopicPartition{ topic: topic; partition: rawParts[pCursor] })
+				pCursor += 1
+				k += 1
+			}
+			result.Set(mid, assigned)
+			ci += 1
+		}
+	}
+	result
+}
+
+/// Computes Kafka `RoundRobinAssignor` partition assignments across `members`.
+pub fun AssignRoundRobin(
+	members: List[GroupMemberSubscription],
+	topicPartitions: Map[String, List[I32]],
+) -> Map[String, List[TopicPartition]] {
+	let result: Map[String, List[TopicPartition]] = [:]
+	let subById: Map[String, GroupMemberSubscription] = [:]
+	let memberIds: List[String] = []
+	for m in members {
+		result.Set(m.memberId, [])
+		subById.Set(m.memberId, m)
+		memberIds.Push(m.memberId)
+	}
+	let sortedMembers = SortStrings(memberIds)
+	if sortedMembers.Len() == 0 {
+		return result
+	}
+
+	let topicSet: Map[String, Bool] = [:]
+	let topicsRaw: List[String] = []
+	for m in members {
+		for t in m.topics {
+			if !topicSet.Has(t) {
+				topicSet.Set(t, true)
+				topicsRaw.Push(t)
+			}
+		}
+	}
+	let sortedTopics = SortStrings(topicsRaw)
+
+	let allTps: List[TopicPartition] = []
+	for topic in sortedTopics {
+		if let .Some(ps) = topicPartitions.Get(topic) {
+			for p in SortI32s(ps) {
+				allTps.Push(TopicPartition{ topic: topic; partition: p })
+			}
+		}
+	}
+
+	let nMembers = sortedMembers.Len()
+	var cursor: I64 = 0
+	for tp in allTps {
+		var tries: I64 = 0
+		for tries < nMembers {
+			let mid = sortedMembers[cursor]
+			cursor = (cursor + 1) % nMembers
+			if let .Some(sub) = subById.Get(mid) {
+				if MemberSubscribesTo(sub, tp.topic) {
+					let assigned = result.Get(mid) ?? []
+					assigned.Push(tp)
+					result.Set(mid, assigned)
+					break
+				}
+			}
+			tries += 1
+		}
+	}
+	result
+}
+
+fun GroupTopicPartitions(tps: List[TopicPartition]) -> ConsumerProtocolAssignment {
+	let byTopic: Map[String, List[I32]] = [:]
+	let topicOrder: List[String] = []
+	for tp in tps {
+		match byTopic.Get(tp.topic) {
+			.Some(ps) => {
+				ps.Push(tp.partition)
+				byTopic.Set(tp.topic, ps)
+			}
+			.None => {
+				topicOrder.Push(tp.topic)
+				byTopic.Set(tp.topic, [tp.partition])
+			}
+		}
+	}
+	let list: List[TopicPartitionAssignment] = []
+	for t in topicOrder {
+		if let .Some(ps) = byTopic.Get(t) {
+			list.Push(TopicPartitionAssignment{ topic: t; partitions: ps })
+		}
+	}
+	ConsumerProtocolAssignment{ assignments: list }
+}
+
+/// Lifecycle state of a Kafka Consumer Group member.
+pub enum ConsumerGroupState {
+	Unjoined
+	CoordinatorFound
+	Joined
+	Synced
+	RebalanceNeeded
+	Left
+}
+
+/// Sans-IO Consumer Group rebalance state machine:
+/// `FindCoordinator` -> `JoinGroup` -> `SyncGroup` -> `Heartbeat` -> (`RebalanceNeeded`) -> `LeaveGroup`.
+pub struct ConsumerGroupStateMachine {
+	pub groupId: String
+	pub topics: List[String]
+	pub strategy: AssignorStrategy
+	pub sessionTimeoutMs: I32
+	pub rebalanceTimeoutMs: I32
+	pub state: ConsumerGroupState
+	pub coordinatorNodeId: I32
+	pub coordinatorHost: String
+	pub coordinatorPort: I32
+	pub memberId: String
+	pub generationId: I32
+	pub leaderId: String
+	pub isLeader: Bool
+	pub assigned: List[TopicPartition]
+	groupMembers: List[JoinGroupMember]
+}
+
+def ConsumerGroupStateMachine {
+	/// Creates a new consumer group rebalance state machine for `groupId` subscribing to `topics`.
+	pub fun New(groupId: String, topics: List[String], strategy: AssignorStrategy) -> ConsumerGroupStateMachine {
+		ConsumerGroupStateMachine{
+			groupId: groupId
+			topics: topics
+			strategy: strategy
+			sessionTimeoutMs: 30000 as I32
+			rebalanceTimeoutMs: 60000 as I32
+			state: .Unjoined
+			coordinatorNodeId: -1 as I32
+			coordinatorHost: ""
+			coordinatorPort: 0 as I32
+			memberId: ""
+			generationId: -1 as I32
+			leaderId: ""
+			isLeader: false
+			assigned: []
+			groupMembers: []
+		}
+	}
+
+	/// Transitions on a `FindCoordinatorResponse`, storing coordinator broker metadata.
+	pub fun OnCoordinatorFound(var self, resp: FindCoordinatorResponse) -> Unit ! KafkaError {
+		if !resp.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(resp.errorCode, "kafka group: FindCoordinator failed"))
+		}
+		self.coordinatorNodeId = resp.nodeId
+		self.coordinatorHost = resp.host
+		self.coordinatorPort = resp.port
+		self.state = .CoordinatorFound
+		.Ok(.())
+	}
+
+	/// Builds the `JoinGroupRequest` for the current state and subscription.
+	pub fun BuildJoinRequest(self) -> JoinGroupRequest {
+		let meta = EncodeConsumerProtocolMetadata(ConsumerProtocolMetadata{ topics: self.topics })
+		JoinGroupRequest{
+			groupId: self.groupId
+			sessionTimeoutMs: self.sessionTimeoutMs
+			rebalanceTimeoutMs: self.rebalanceTimeoutMs
+			memberId: self.memberId
+			protocols: [JoinGroupProtocol{ name: self.strategy.ProtocolName(); metadata: meta }]
+		}
+	}
+
+	/// Transitions on `JoinGroupResponse`, capturing `memberId`, `generationId`, and leader member list.
+	pub fun OnJoinGroupResponse(var self, resp: JoinGroupResponse) -> Unit ! KafkaError {
+		if !resp.errorCode.IsOk() {
+			if resp.errorCode == .UnknownMemberId {
+				self.memberId = ""
+				self.generationId = -1 as I32
+				self.state = .RebalanceNeeded
+			}
+			return .Err(KafkaError.Protocol(resp.errorCode, "kafka group: JoinGroup failed"))
+		}
+		self.memberId = resp.memberId
+		self.generationId = resp.generationId
+		self.leaderId = resp.leader
+		self.isLeader = resp.leader == resp.memberId && resp.memberId != ""
+		self.groupMembers = resp.members
+		self.state = .Joined
+		.Ok(.())
+	}
+
+	/// Builds `SyncGroupRequest`; if this member is the group leader, computes partition assignments
+	/// using `self.strategy` (`Range` or `RoundRobin`) across `topicPartitions`.
+	pub fun BuildSyncRequest(self, topicPartitions: Map[String, List[I32]]) -> SyncGroupRequest ! KafkaError {
+		let wireAssigns: List[SyncGroupAssignment] = []
+		if self.isLeader {
+			let subs: List[GroupMemberSubscription] = []
+			for m in self.groupMembers {
+				let decoded = try DecodeConsumerProtocolMetadata(m.metadata)
+				subs.Push(GroupMemberSubscription{ memberId: m.memberId; topics: decoded.topics })
+			}
+			let plan = match self.strategy {
+				.Range => AssignRange(subs, topicPartitions)
+				.RoundRobin => AssignRoundRobin(subs, topicPartitions)
+			}
+			for m in self.groupMembers {
+				let tps = plan.Get(m.memberId) ?? []
+				let encoded = EncodeConsumerProtocolAssignment(GroupTopicPartitions(tps))
+				wireAssigns.Push(SyncGroupAssignment{ memberId: m.memberId; assignment: encoded })
+			}
+		}
+		.Ok(SyncGroupRequest{
+			groupId: self.groupId
+			generationId: self.generationId
+			memberId: self.memberId
+			assignments: wireAssigns
+		})
+	}
+
+	/// Transitions on `SyncGroupResponse`, decoding this member's assigned `TopicPartition`s.
+	pub fun OnSyncGroupResponse(var self, resp: SyncGroupResponse) -> Unit ! KafkaError {
+		if !resp.errorCode.IsOk() {
+			if resp.errorCode == .RebalanceInProgress || resp.errorCode == .IllegalGeneration {
+				self.state = .RebalanceNeeded
+			} else if resp.errorCode == .UnknownMemberId {
+				self.memberId = ""
+				self.generationId = -1 as I32
+				self.state = .RebalanceNeeded
+			}
+			return .Err(KafkaError.Protocol(resp.errorCode, "kafka group: SyncGroup failed"))
+		}
+		let decoded = try DecodeConsumerProtocolAssignment(resp.assignment)
+		let flat: List[TopicPartition] = []
+		for ta in decoded.assignments {
+			for p in ta.partitions {
+				flat.Push(TopicPartition{ topic: ta.topic; partition: p })
+			}
+		}
+		self.assigned = flat
+		self.state = .Synced
+		.Ok(.())
+	}
+
+	/// Builds a `HeartbeatRequest` for the current generation and member ID.
+	pub fun BuildHeartbeatRequest(self) -> HeartbeatRequest {
+		HeartbeatRequest{
+			groupId: self.groupId
+			generationId: self.generationId
+			memberId: self.memberId
+		}
+	}
+
+	/// Transitions on `HeartbeatResponse`; flags `.RebalanceNeeded` on `RebalanceInProgress` / `IllegalGeneration` / `UnknownMemberId`.
+	pub fun OnHeartbeatResponse(var self, resp: HeartbeatResponse) -> Unit ! KafkaError {
+		if resp.errorCode.IsOk() {
+			return .Ok(.())
+		}
+		if resp.errorCode == .RebalanceInProgress || resp.errorCode == .IllegalGeneration {
+			self.state = .RebalanceNeeded
+		} else if resp.errorCode == .UnknownMemberId {
+			self.memberId = ""
+			self.generationId = -1 as I32
+			self.state = .RebalanceNeeded
+		}
+		.Err(KafkaError.Protocol(resp.errorCode, "kafka group: Heartbeat failed"))
+	}
+
+	/// Builds a `LeaveGroupRequest` for graceful member shutdown.
+	pub fun BuildLeaveRequest(self) -> LeaveGroupRequest {
+		LeaveGroupRequest{ groupId: self.groupId; memberId: self.memberId }
+	}
+
+	/// Transitions to `.Left` on `LeaveGroupResponse`, clearing membership and assigned partitions.
+	pub fun OnLeaveGroupResponse(var self, resp: LeaveGroupResponse) -> Unit ! KafkaError {
+		if !resp.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(resp.errorCode, "kafka group: LeaveGroup failed"))
+		}
+		self.memberId = ""
+		self.generationId = -1 as I32
+		self.leaderId = ""
+		self.isLeader = false
+		self.assigned = []
+		self.groupMembers = []
+		self.state = .Left
+		.Ok(.())
+	}
+}

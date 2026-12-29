@@ -3,6 +3,8 @@
 //!
 //! Zero OS or networking dependencies; compiles on all Lin targets.
 
+import gzip
+
 /// RecordBatch format magic byte for Kafka v2 (0.11+).
 pub const RECORD_BATCH_MAGIC_V2: I8 = 2 as I8
 
@@ -213,6 +215,14 @@ def RecordBatch {
 		((self.attributes as I64) & 7) as I16
 	}
 
+	/// Returns a copy of this batch configured with the given compression codec (`COMPRESSION_NONE` or `COMPRESSION_GZIP`).
+	pub fun WithCompression(self, codec: I16) -> RecordBatch {
+		var copy = self
+		let cleared = (copy.attributes as I64) & ~7
+		copy.attributes = (cleared | ((codec as I64) & 7)) as I16
+		copy
+	}
+
 	/// Returns `true` if this batch is marked as a transactional control batch (bit 5).
 
 	pub fun IsControlBatch(self) -> Bool {
@@ -247,6 +257,8 @@ def RecordBatch {
 		w.WriteI32(self.baseSequence)
 		w.WriteI32(recCount as I32)
 
+		let compression = self.CompressionType()
+		let recStartPos = w.Len()
 		let hasExplicitOffsets = recCount > 0 && self.records[0].offset >= self.baseOffset &&
 			(recCount == 1 || self.records[1].offset > self.records[0].offset)
 		var i: I64 = 0
@@ -413,6 +425,18 @@ def RecordBatch {
 			i += 1
 		}
 
+		// For COMPRESSION_GZIP, gzip-compress the encoded records slice in place before computing length and CRC32C.
+		if compression == COMPRESSION_GZIP && w.Len() > recStartPos {
+			let rawLen = w.Len() - recStartPos
+			let rawRecords = List[U8].WithCapacity(rawLen)
+			rawRecords.AppendSlice(w.buf[recStartPos..w.Len()])
+			let compressed = gzip.GzipCompress(rawRecords)
+			let prefix = List[U8].WithCapacity(recStartPos + compressed.Len())
+			prefix.AppendSlice(w.buf[0..recStartPos])
+			prefix.AppendSlice(compressed.AsSlice())
+			w.buf = prefix
+		}
+
 		let batchEnd = w.Len()
 		let batchLen = (batchEnd - batchStart - 12) as I32
 		w.PutI32At(batchLenPos, batchLen)
@@ -532,9 +556,9 @@ fun DecodeRecordBatchAtInternal(
 	var br = WireReader.FromRange(buf, crcStart, batchEnd)
 	let attributes = try br.ReadI16()
 	let compression = ((attributes as I64) & 7) as I16
-	if compression != COMPRESSION_NONE {
+	if compression != COMPRESSION_NONE && compression != COMPRESSION_GZIP {
 		return .Err(KafkaError.Codec("kafka record batch: unsupported compression codec " + (compression as I64).ToString() +
-			" (only uncompressed batches are decoded)"))
+			" (supported: none, gzip)"))
 	}
 
 	let lastOffsetDelta = try br.ReadI32()
@@ -548,9 +572,27 @@ fun DecodeRecordBatchAtInternal(
 		return .Err(KafkaError.Codec("kafka record batch: negative recordsCount " + recordsCount.ToString()))
 	}
 
+	// If gzip-compressed, decompress the records payload with a strict bomb cap equal to `limit`.
+	var recReader = br
+	if compression == COMPRESSION_GZIP && recordsCount > 0 {
+		let compLen = br.Remaining()
+		let compBytes = List[U8].WithCapacity(compLen)
+		compBytes.AppendSlice(buf[br.pos..batchEnd])
+		let decompressed = match gzip.GzipDecompressWithLimit(compBytes, limit) {
+			.Ok(out) => out
+			.Err(ge) => {
+				if ge.kind == .LimitExceeded {
+					return .Err(KafkaError.Limit("kafka record batch: gzip decompressed payload exceeds max " + limit.ToString() + " bytes"))
+				}
+				return .Err(KafkaError.Codec("kafka record batch: corrupt gzip payload: " + ge.ToString()))
+			}
+		}
+		recReader = WireReader.New(decompressed)
+	}
+
 	// Capacity hint is bounded by the minimum encoded record size (7 bytes) to
 	// avoid over-allocating on malformed/truncated record counts (overflow-safe division).
-	let remBytes = br.Remaining()
+	let remBytes = recReader.Remaining()
 	let recHint = if recordsCount <= remBytes / 7 {
 		recordsCount
 	} else {
@@ -559,33 +601,33 @@ fun DecodeRecordBatchAtInternal(
 	let records = List[Record].WithCapacity(if recHint > 0 { recHint } else { 0 })
 	var i: I64 = 0
 	for i < recordsCount {
-		let recLen = try br.ReadVarint() as I64
-		if recLen < 0 || recLen > br.Remaining() {
+		let recLen = try recReader.ReadVarint() as I64
+		if recLen < 0 || recLen > recReader.Remaining() {
 			return .Err(KafkaError.Codec("kafka record batch: invalid record length " + recLen.ToString()))
 		}
-		let recEnd = br.pos + recLen
-		let savedEnd = br.end
-		br.end = recEnd
+		let recEnd = recReader.pos + recLen
+		let savedEnd = recReader.end
+		recReader.end = recEnd
 
-		let recAttrs = try br.ReadI8()
-		let tsDelta = try br.ReadVarlong()
-		let offDelta = try br.ReadVarint() as I64
+		let recAttrs = try recReader.ReadI8()
+		let tsDelta = try recReader.ReadVarlong()
+		let offDelta = try recReader.ReadVarint() as I64
 
-		let keyLen = try br.ReadVarint() as I64
+		let keyLen = try recReader.ReadVarint() as I64
 		var keyOpt: ?List[U8] = .None
 		if keyLen >= 0 {
-			let k = try br.ReadRawBytes(keyLen)
+			let k = try recReader.ReadRawBytes(keyLen)
 			keyOpt = .Some(k)
 		}
 
-		let valLen = try br.ReadVarint() as I64
+		let valLen = try recReader.ReadVarint() as I64
 		var valOpt: ?List[U8] = .None
 		if valLen >= 0 {
-			let v = try br.ReadRawBytes(valLen)
+			let v = try recReader.ReadRawBytes(valLen)
 			valOpt = .Some(v)
 		}
 
-		let hdrCount = try br.ReadVarint() as I64
+		let hdrCount = try recReader.ReadVarint() as I64
 		if hdrCount < 0 {
 			return .Err(KafkaError.Codec("kafka record batch: negative headersCount " + hdrCount.ToString()))
 		}
@@ -593,23 +635,23 @@ fun DecodeRecordBatchAtInternal(
 			let empty: List[RecordHeader] = []
 			empty
 		} else {
-			let hdrHint = if hdrCount <= br.Remaining() / 2 {
+			let hdrHint = if hdrCount <= recReader.Remaining() / 2 {
 				hdrCount
 			} else {
-				br.Remaining() / 2
+				recReader.Remaining() / 2
 			}
 			let hlist = List[RecordHeader].WithCapacity(if hdrHint > 0 { hdrHint } else { 0 })
 			var hi: I64 = 0
 			for hi < hdrCount {
-				let hkLen = try br.ReadVarint() as I64
+				let hkLen = try recReader.ReadVarint() as I64
 				if hkLen < 0 {
 					return .Err(KafkaError.Codec("kafka record batch: negative header key length"))
 				}
-				let hk = try br.ReadRawString(hkLen)
-				let hvLen = try br.ReadVarint() as I64
+				let hk = try recReader.ReadRawString(hkLen)
+				let hvLen = try recReader.ReadVarint() as I64
 				var hvOpt: ?List[U8] = .None
 				if hvLen >= 0 {
-					let hv = try br.ReadRawBytes(hvLen)
+					let hv = try recReader.ReadRawBytes(hvLen)
 					hvOpt = .Some(hv)
 				}
 				hlist.Push(RecordHeader{ key: hk; value: hvOpt })
@@ -627,8 +669,8 @@ fun DecodeRecordBatchAtInternal(
 			headers: hdrs
 		})
 
-		br.end = savedEnd
-		br.pos = recEnd
+		recReader.end = savedEnd
+		recReader.pos = recEnd
 		i += 1
 	}
 
