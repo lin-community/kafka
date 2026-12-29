@@ -1,7 +1,7 @@
 [package]
 name = "kafka"
 version = "0.3.1"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin Apache Kafka binary wire protocol client with TLS 1.3, SASL PLAIN/SCRAM, RecordBatch v2 gzip compression, multi-broker leader routing, and Consumer Group rebalance state machine."
 description_zh = "纯 Lin 实现的 Apache Kafka 二进制线协议客户端，支持 TLS 1.3、SASL PLAIN/SCRAM 认证、RecordBatch v2 gzip 压缩、多 Broker Leader 路由与消费者组再均衡状态机。"
