@@ -1,0 +1,97 @@
+//! Loopback `>= 64 KiB` `WriteVectoredPair` & `WriteVectoredSegments` torture tests
+//! and `KafkaProtocol` oversized/negative frame-bomb tests for `kafka`.
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import smart_socket
+import std.testing
+
+fun MakeDeterministicPayload(size: I64, corrId: I32) -> List[U8] {
+	var w = WireWriter.NewWithCapacity(size)
+	ResponseHeader.New(corrId).EncodeTo(var w, 0 as I16)
+	var i: I64 = w.Len()
+	for i < size {
+		w.WriteU8((i * 31 + 17 & 0xFF) as U8)
+		i += 1
+	}
+	w.Bytes()
+}
+
+@Test
+fun TestKafkaVectoredPair64KiBLoopbackAndProtocolBombs(t: ^testing.Test) {
+	// 1. Verify KafkaProtocol fails closed on 0x40000000 & 0x80000000 frame bombs BEFORE allocating.
+	let proto = KafkaProtocol(DEFAULT_MAX_FRAME_BYTES)
+	let dec = proto.decode
+	var rb1G = smart_socket.ReadBuffer.New(64, 4096)
+	t.Assert(rb1G.Append([0x40u8, 0x00u8, 0x00u8, 0x00u8].AsSlice()).IsOk())
+	match dec(var rb1G) {
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "0x40000000 bomb must return LimitExceeded")
+		.Ok(_) => t.Fail("0x40000000 bomb must fail closed")
+	}
+	var rbNeg = smart_socket.ReadBuffer.New(64, 4096)
+	t.Assert(rbNeg.Append([0x80u8, 0x00u8, 0x00u8, 0x00u8].AsSlice()).IsOk())
+	match dec(var rbNeg) {
+		.Err(e) => t.Assert(e.kind == .Protocol, "0x80000000 negative length must return Protocol")
+		.Ok(_) => t.Fail("0x80000000 negative length must fail closed")
+	}
+
+	// 2. Live loopback >= 64 KiB (80 KiB) WriteVectoredPair round-trip.
+	var opts = SmartTransportOptions.Default()
+	opts.maxFrameBytes = 1_048_576
+	opts.maxReadBufferBytes = 2_097_152
+
+	let proc = smart_socket.MessageProcessor[KafkaFrame].FromHandler { sess, frame =>
+		var echo = List[U8].WithCapacity(frame.payload.Len())
+		echo.AppendSlice(frame.payload.AsSlice())
+		_ = WriteKafkaVectoredPair(sess, var echo, opts.maxFrameBytes)
+	}
+	var srv = SmartKafkaServer.New(opts, proc)
+	let port = t.AssertOk(srv.Start("127.0.0.1", 0u16))
+	defer {
+		srv.Shutdown()
+	}
+
+	var cli = SmartKafkaClient.New(opts, 16)
+	t.Assert(cli.Connect("127.0.0.1:" + (port as I64).ToString()).IsOk())
+	defer {
+		cli.Close()
+	}
+
+	let payloadSize: I64 = 81_920 // 80 KiB (>= 64 KiB)
+	let expected = MakeDeterministicPayload(payloadSize, 0x13572468 as I32)
+	var owned = SliceBytes(expected, 0, expected.Len())
+	t.Assert(cli.SendPayloadOwnedVectored(var owned).IsOk())
+	t.Assert(cli.Flush(5_000).IsOk())
+
+	let got = t.AssertOk(cli.RecvFrame(5_000))
+	t.Equal(got.payload.Len(), payloadSize)
+	t.Equal(got.CorrelationId() ?? 0 as I32, 0x13572468 as I32)
+	t.Assert(BytesEqual(got.payload, expected), "80 KiB WriteVectoredPair loopback payload mismatch")
+
+	// Also exercise 3-segment WriteKafkaProduceVectored >= 64 KiB.
+	let sess = match cli.Session() {
+		.Some(s) => s
+		.None => {
+			t.Fail("missing client session")
+			return
+		}
+	}
+	var hdr = List[U8].WithCapacity(4)
+	var hw = WireWriter.New()
+	ResponseHeader.New(0x24681357 as I32).EncodeTo(var hw, 0 as I16)
+	hdr.AppendSlice(hw.Bytes().AsSlice())
+	let bodyLen: I64 = 70_000
+	var body = List[U8].WithCapacity(bodyLen)
+	var k: I64 = 0
+	for k < bodyLen {
+		body.Push((k * 13 + 7 & 0xFF) as U8)
+		k += 1
+	}
+	let bodyCopy = SliceBytes(body, 0, body.Len())
+	t.Assert(WriteKafkaProduceVectored(sess, var hdr, var body, opts.maxFrameBytes).IsOk())
+	t.Assert(cli.Flush(5_000).IsOk())
+	let got2 = t.AssertOk(cli.RecvFrame(5_000))
+	t.Equal(got2.payload.Len(), 4 + bodyLen)
+	t.Equal(got2.CorrelationId() ?? 0 as I32, 0x24681357 as I32)
+	t.Assert(BytesEqual(SliceBytes(got2.payload, 4, got2.payload.Len()), bodyCopy), "70 KiB ProduceVectored mismatch")
+}

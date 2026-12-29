@@ -346,7 +346,11 @@ def WireReader {
 
 	pub fun ReadTaggedFields(var self) -> List[TaggedField] ! KafkaError {
 		let count = try self.ReadUvarint32() as I64
-		let out: List[TaggedField] = []
+		if count > self.Remaining() / 2 {
+			return .Err(KafkaError.Codec("kafka wire: tagged fields count " + count.ToString() +
+				" exceeds remaining bytes " + self.Remaining().ToString()))
+		}
+		let out: List[TaggedField] = List[TaggedField].WithCapacity(count)
 		var i: I64 = 0
 		for i < count {
 			let tag = try self.ReadUvarint32()

@@ -450,6 +450,12 @@ def ScramClient {
 		self.hasServerSig = true
 
 		let clientFinal = clientFinalNoProof + ",p=" + encoding.Base64Encode(proof.AsSlice())
+		crypto.Zeroize(saltedPassword.AsSlice())
+		crypto.Zeroize(clientKey.AsSlice())
+		crypto.Zeroize(storedKey.AsSlice())
+		crypto.Zeroize(serverKey.AsSlice())
+		crypto.Zeroize(clientSig.AsSlice())
+		crypto.Zeroize(proof.AsSlice())
 		.Ok(StringToBytes(clientFinal))
 	}
 

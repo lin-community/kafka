@@ -1,0 +1,272 @@
+//! Adversarial wire-codec torture suite for `kafka`:
+//! - Oversized & negative frame-length bombs failing closed BEFORE allocating
+//! - CRC32C 1-bit tamper rejection across every byte of RecordBatch v2 (uncompressed & gzip)
+//! - Truncated frames/batches, uvarint32/uvarint64 overflow, ZigZag extreme boundaries
+//! - Compact strings/bytes/arrays, tagged-field count bombs, correlation IDs
+//! - Concurrent `--race` stress across codec, CRC32C, and RecordBatch v2.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeTestRecordBatch(compression: I16) -> RecordBatch {
+	let recs: List[Record] = [
+		Record.FromStrings("k0", "payload-alpha-0123456789")
+			.WithTimestamp(1700000001000)
+			.WithHeader("trace-id", "t-001"),
+		Record.New(
+			.None,
+			.Some(StringToBytes("payload-beta-null-key")),
+			[RecordHeader.FromString("x-env", "prod"), RecordHeader.New("x-null", .None)],
+		).WithTimestamp(1700000002500),
+		Record.FromStrings("k2", "payload-gamma-repeating-repeating-repeating-repeating")
+			.WithTimestamp(1700000005000),
+	]
+	RecordBatch.FromRecords(recs, 1700000000000).WithCompression(compression)
+}
+
+@Test
+fun TestKafkaFrameLengthBombsFailClosedBeforeAlloc(t: ^testing.Test) {
+	// 1. 0x40000000 (1 GiB) frame length on a 4-byte buffer -> fails closed with Limit before alloc.
+	let bomb1GiB: List[U8] = [0x40u8, 0x00u8, 0x00u8, 0x00u8]
+	match UnframeKafkaPacketWithError(bomb1GiB, 0, DEFAULT_MAX_FRAME_BYTES) {
+		.Ok(_) => t.Fail("0x40000000 frame bomb must fail closed")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded for 1GiB bomb, got " + e.ToString())
+	}
+
+	// 2. 0x7FFFFFFF (I32.MAX) frame length on 8-byte buffer -> fails closed with Limit.
+	let bombMax: List[U8] = [0x7Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 1u8, 2u8, 3u8, 4u8]
+	match UnframeKafkaPacketWithError(bombMax, 0, 1024) {
+		.Ok(_) => t.Fail("0x7FFFFFFF frame bomb must fail closed")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded for 0x7FFFFFFF")
+	}
+
+	// 3. Negative signed 32-bit lengths (0x80000000 = I32.MIN, 0xFFFFFFFF = -1) -> fails closed with Codec.
+	let negMin: List[U8] = [0x80u8, 0x00u8, 0x00u8, 0x00u8]
+	match UnframeKafkaPacketWithError(negMin, 0, DEFAULT_MAX_FRAME_BYTES) {
+		.Ok(_) => t.Fail("0x80000000 negative frame length must fail closed")
+		.Err(e) => t.Assert(e.kind == .Protocol, "expected Protocol for I32.MIN frame length")
+	}
+	let negOne: List[U8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	match UnframeKafkaPacketWithError(negOne, 0, DEFAULT_MAX_FRAME_BYTES) {
+		.Ok(_) => t.Fail("-1 frame length must fail closed")
+		.Err(e) => t.Assert(e.kind == .Protocol, "expected Protocol for -1 frame length")
+	}
+
+	// 4. Exact boundary: maxFrameBytes passes, maxFrameBytes + 1 fails.
+	let payload16 = List[U8].WithCapacity(16)
+	var i: I64 = 0
+	for i < 16 {
+		payload16.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	let framed16 = t.AssertOk(FrameKafkaPacketWithLimit(payload16, 16))
+	match UnframeKafkaPacketWithError(framed16, 0, 16) {
+		.Ok(.Some(pair)) => {
+			t.Equal(pair.1, 20)
+			t.Assert(BytesEqual(pair.0, payload16))
+		}
+		_ => t.Fail("exact maxFrameBytes=16 must decode")
+	}
+	match UnframeKafkaPacketWithError(framed16, 0, 15) {
+		.Ok(_) => t.Fail("frame of 16 bytes with maxFrameBytes=15 must fail")
+		.Err(e) => t.Assert(e.kind == .LimitExceeded, "expected LimitExceeded at limit+1")
+	}
+
+	// 5. Truncated prefix (< 4 bytes) and truncated body return Ok(None) without error or crash.
+	let prefix3: List[U8] = [0u8, 0u8, 0u8]
+	match UnframeKafkaPacketWithError(prefix3, 0, 1024) {
+		.Ok(.None) => {}
+		_ => t.Fail("3-byte prefix should return Ok(None)")
+	}
+	let truncBody: List[U8] = [0u8, 0u8, 0u8, 10u8, 1u8, 2u8]
+	match UnframeKafkaPacketWithError(truncBody, 0, 1024) {
+		.Ok(.None) => {}
+		_ => t.Fail("truncated body within limit should return Ok(None)")
+	}
+}
+
+@Test
+fun TestKafkaCrc32cSingleBitTamperAllPositions(t: ^testing.Test) {
+	// Verify RFC 3720 iSCSI vector first.
+	t.Equal(Crc32cString("123456789") as I64, 0xE3069283)
+
+	// Test both uncompressed and gzip-compressed RecordBatch v2.
+	let codecs: List[I16] = [COMPRESSION_NONE, COMPRESSION_GZIP]
+	for codec in codecs {
+		let batch = MakeTestRecordBatch(codec)
+		let wire = batch.Encode()
+		let dec = t.AssertOk(DecodeRecordBatch(wire))
+		t.Equal(dec.records.Len(), 3)
+		t.Equal(dec.records[0].KeyString() ?? "", "k0")
+		t.Equal(dec.records[0].ValueString() ?? "", "payload-alpha-0123456789")
+		t.Assert(dec.records[1].key.IsNone())
+		t.Equal(dec.records[2].KeyString() ?? "", "k2")
+
+		// Flip 1 bit at every single byte from CRC field (offset 17) through end of batch.
+		var pos: I64 = 17
+		for pos < wire.Len() {
+			let tampered = SliceBytes(wire, 0, wire.Len())
+			tampered[pos] = tampered[pos] ^ 0x01u8
+			match DecodeRecordBatch(tampered) {
+				.Ok(_) => t.Fail("1-bit tamper at offset " + pos.ToString() + " (codec=" +
+					(codec as I64).ToString() + ") MUST be rejected by CRC32C")
+				.Err(_) => {}
+			}
+			pos += 1
+		}
+
+		// Truncating the batch at any prefix length must fail closed.
+		var cut: I64 = 0
+		for cut < wire.Len() {
+			let partial = SliceBytes(wire, 0, cut)
+			match DecodeRecordBatch(partial) {
+				.Ok(_) => t.Fail("truncated RecordBatch len=" + cut.ToString() + " must fail")
+				.Err(_) => {}
+			}
+			cut += 7
+		}
+	}
+}
+
+@Test
+fun TestKafkaVarintOverflowZigZagAndCompactEdgeCases(t: ^testing.Test) {
+	// ZigZag extreme boundaries for I32 and I64.
+	let i32Vals: List[I32] = [
+		0 as I32, -1 as I32, 1 as I32, -64 as I32, 63 as I32, 64 as I32, -65 as I32,
+		-2147483648 as I32, 2147483647 as I32,
+	]
+	let i64Vals: List[I64] = [
+		0, -1, 1, -64, 63, 64, -65, -2147483648, 2147483647, -9223372036854775807 - 1,
+		9223372036854775807,
+	]
+	var w = WireWriter.New()
+	for v in i32Vals {
+		w.WriteVarint(v)
+	}
+	for v in i64Vals {
+		w.WriteVarlong(v)
+	}
+	w.WriteCompactNullableString(.None)
+	w.WriteCompactNullableString(.Some(""))
+	w.WriteCompactString("compact-ok")
+	w.WriteCompactNullableBytes(.None)
+	w.WriteCompactBytes(StringToBytes("raw"))
+	w.WriteCompactArrayLen(-1)
+	w.WriteCompactArrayLen(0)
+	w.WriteCompactArrayLen(7)
+	w.WriteTaggedFields([TaggedField.New(3u32, StringToBytes("tv"))])
+
+	var r = WireReader.New(w.Bytes())
+	for v in i32Vals {
+		t.Equal(t.AssertOk(r.ReadVarint()) as I64, v as I64)
+	}
+	for v in i64Vals {
+		t.Equal(t.AssertOk(r.ReadVarlong()), v)
+	}
+	t.Assert(t.AssertOk(r.ReadCompactNullableString()).IsNone())
+	t.Equal(t.AssertOk(r.ReadCompactNullableString()) ?? "X", "")
+	t.Equal(t.AssertOk(r.ReadCompactString()), "compact-ok")
+	t.Assert(t.AssertOk(r.ReadCompactNullableBytes()).IsNone())
+	t.Equal(BytesToString(t.AssertOk(r.ReadCompactBytes())), "raw")
+	t.Equal(t.AssertOk(r.ReadCompactArrayLen()), -1)
+	t.Equal(t.AssertOk(r.ReadCompactArrayLen()), 0)
+	t.Equal(t.AssertOk(r.ReadCompactArrayLen()), 7)
+	let tags = t.AssertOk(r.ReadTaggedFields())
+	t.Equal(tags.Len(), 1)
+	t.Equal(tags[0].tag as I64, 3)
+	t.Equal(BytesToString(tags[0].data), "tv")
+	t.Equal(r.Remaining(), 0)
+
+	// Uvarint32 overflow: 5th byte has bit 4 set (0x10) -> must fail!
+	let ov32a: List[U8] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x10u8]
+	var rOv32a = WireReader.New(ov32a)
+	t.Assert(rOv32a.ReadUvarint32().IsErr(), "uvarint32 5th byte 0x10 must overflow")
+
+	// Uvarint32 6 bytes -> must fail!
+	let ov32b: List[U8] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+	var rOv32b = WireReader.New(ov32b)
+	t.Assert(rOv32b.ReadUvarint32().IsErr(), "6-byte uvarint32 must fail")
+
+	// Uvarint64 overflow: 10th byte has bit 1 set (0x02) -> must fail!
+	let ov64a: List[U8] = [
+		0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x02u8,
+	]
+	var rOv64a = WireReader.New(ov64a)
+	t.Assert(rOv64a.ReadUvarint64().IsErr(), "uvarint64 10th byte 0x02 must overflow")
+
+	// Uvarint64 truncated (continuation bit set at EOF) -> must fail!
+	let truncVar: List[U8] = [0x80u8, 0x80u8]
+	var rTrunc = WireReader.New(truncVar)
+	t.Assert(rTrunc.ReadUvarint32().IsErr(), "truncated uvarint32 must fail")
+	var rTrunc64 = WireReader.New(truncVar)
+	t.Assert(rTrunc64.ReadUvarint64().IsErr(), "truncated uvarint64 must fail")
+
+	// Tagged-fields count bomb on tiny buffer -> fails closed BEFORE allocating!
+	var wb = WireWriter.New()
+	wb.WriteUvarint32(1000000u32)
+	var rBomb = WireReader.New(wb.Bytes())
+	t.Assert(rBomb.ReadTaggedFields().IsErr(), "tagged-field count bomb must fail closed")
+
+	// RequestHeader v2 & ResponseHeader v1 correlation ID round-trip.
+	var hw = WireWriter.New()
+	RequestHeader.New(API_PRODUCE, 9 as I16, 0x12345678 as I32, .Some("client-a"))
+		.EncodeTo(var hw, 2 as I16)
+	ResponseHeader.New(0x12345678 as I32).EncodeTo(var hw, 1 as I16)
+	var hr = WireReader.New(hw.Bytes())
+	let reqH = t.AssertOk(RequestHeader.DecodeFrom(var hr, 2 as I16))
+	let respH = t.AssertOk(ResponseHeader.DecodeFrom(var hr, 1 as I16))
+	t.Equal(reqH.correlationId as I64, 0x12345678)
+	t.Equal(respH.correlationId as I64, 0x12345678)
+	t.Equal(reqH.clientId ?? "", "client-a")
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestKafkaConcurrentTortureRaceStress(t: ^testing.Test) {
+	let plainWire = MakeTestRecordBatch(COMPRESSION_NONE).Encode()
+	let gzipWire = MakeTestRecordBatch(COMPRESSION_GZIP).Encode()
+	let bomb: List[U8] = [0x40u8, 0x00u8, 0x00u8, 0x00u8]
+
+	let tasks = List[Task[I64]].WithCapacity(4)
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		tasks.Push(spawn {
+			var ok: I64 = 0
+			var iter: I64 = 0
+			for iter < 150 {
+				if let .Ok(b) = DecodeRecordBatch(plainWire) {
+					if b.records.Len() == 3 {
+						ok += 1
+					}
+				}
+				if let .Ok(b) = DecodeRecordBatch(gzipWire) {
+					if b.records.Len() == 3 {
+						ok += 1
+					}
+				}
+				if UnframeKafkaPacketWithError(bomb, 0, DEFAULT_MAX_FRAME_BYTES).IsErr() {
+					ok += 1
+				}
+				let enc = RecordBatch.FromRecords(
+					[Record.FromStrings("k" + wid.ToString(), "v" + iter.ToString())],
+					1700000000000 + iter,
+				).Encode()
+				if let .Ok(dec) = DecodeRecordBatch(enc) {
+					if dec.records.Len() == 1 {
+						ok += 1
+					}
+				}
+				iter += 1
+			}
+			ok
+		})
+		w += 1
+	}
+	var total: I64 = 0
+	for task in tasks {
+		total += task.Join()
+	}
+	t.Equal(total, 4 * 150 * 4)
+}
