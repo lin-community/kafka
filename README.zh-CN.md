@@ -52,7 +52,7 @@
 
 ```toml
 [dependencies]
-"lin-community/kafka" = "0.3.4"
+"lin-community/kafka" = "0.3.6"
 ```
 
 ```bash
@@ -139,20 +139,19 @@ fun StreamExample() -> Unit ! kafka.KafkaError {
 
 ## 性能基准（Benchmarks）
 
-在 Apple M6（`aarch64-macos`，Lin `0.22.0-rc.1`）下使用 `lin bench . --samples 5 --time 200ms` 实测，对比 `0.3.3` 基线与 `0.3.4`（无 GC pin 大端读取、单遍 `KafkaProtocol.decode`、内联 `< 0x80` ZigZag 快路径与零分配 `*Into` / span 编解码）：
+在 `aarch64-macos`（`Lin 0.22.0`）下使用 `lin bench --opt speed --time 100ms --samples 3 .` 实测 `0.3.6`（模块化编解码拆分、无分支 ZigZag 编解码、预分配 `WireWriter.WriteBytes` 与零分配 `*Into` / span 编解码）：
 
-| 基准项 | `0.3.3` 中位数 | `0.3.4` 中位数 | `0.3.4` 吞吐 | `0.3.4` 分配 | 加速比 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchKafkaCrc32c64KB` | `7.1 us` | `5.3 us` | `11.62 GB/s` | `0 B / 0` | `1.34×` |
-| `BenchKafkaWireRoundTrip64KB` | `17.4 us` | `9.2 us` | `6.66 GB/s` | `256.2 KB / 8` | `1.89×` |
-| `BenchKafkaWireRoundTripInto64KB`（零分配） | `17.4 us`* | `751.2 ns` | `81.25 GB/s` | `0 B / 0` | `23.16×` |
-| `BenchKafkaRecordBatchEncodeDecode64` | `114.3 us` | `86.5 us` | `52.1 MB/s` | `28.8 KB / 579` | `1.32×` |
-| `BenchKafkaRecordBatchEncodeIntoDecodeSpans64`（零分配） | `114.3 us`* | `20.7 us` | `218.0 MB/s` | `0 B / 0` | `5.52×` |
-| `BenchKafkaProduceSendRecv64KB` | `5.3 us` | `4.6 us` | `13.41 GB/s` | `65.4 KB / 9` | `1.15×` |
-| `BenchSmartKafkaReadBufferDecodeAndSharedBytes/readbuffer_decode` | `414.9 ns` | `348.2 ns` | `156.1 MB/s` | `113 B / 2` | `1.19×` |
-| `BenchSmartKafkaReadBufferDecodeAndSharedBytes/shared_bytes_encode` | `381.3 ns` | `325.2 ns` | `155.4 MB/s` | `128 B / 3` | `1.17×` |
-
-*\*与 `0.3.3` 同负载 / 同 64 条记录批次的分配式往返基线对比。*
+| 基准项 | `0.3.6` 中位数 | `0.3.6` 吞吐 | `0.3.6` 分配 |
+| --- | ---: | ---: | ---: |
+| `BenchKafkaTransportPlainRoundTrip1KB` | `24.6 us` | `79.5 MB/s` | `0 B / 0` |
+| `BenchKafkaCrc32c64KB` | `5.8 us` | `10.47 GB/s` | `0 B / 0` |
+| `BenchKafkaWireRoundTrip64KB` | `9.8 us` | `6.22 GB/s` | `256.2 KB / 7` |
+| `BenchKafkaWireRoundTripInto64KB`（零分配） | `743.2 ns` | `82.12 GB/s` | `0 B / 0` |
+| `BenchKafkaRecordBatchEncodeDecode64` | `87.5 us` | `51.5 MB/s` | `28.6 KB / 574` |
+| `BenchKafkaRecordBatchEncodeIntoDecodeSpans64`（零分配） | `23.5 us` | `191.6 MB/s` | `0 B / 0` |
+| `BenchKafkaProduceSendRecv64KB` | `5.7 us` | `10.81 GB/s` | `65.4 KB / 9` |
+| `BenchSmartKafkaReadBufferDecodeAndSharedBytes/readbuffer_decode` | `381.5 ns` | `142.5 MB/s` | `114 B / 2` |
+| `BenchSmartKafkaReadBufferDecodeAndSharedBytes/shared_bytes_encode` | `369.4 ns` | `136.8 MB/s` | `127 B / 3` |
 
 ## 测试与验证
 

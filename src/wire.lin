@@ -164,48 +164,28 @@ pub fun VarlongLen(value: I64) -> I64 {
 @Inline
 @NoGC
 pub fun ZigZagEncode32(v: I32) -> U32 {
-	if v >= 0 as I32 {
-		(v as U32) << 1
-	} else {
-		let mag = -(v + 1 as I32) as U32
-		(mag << 1) | (1 as U32)
-	}
+	((v as U32) << 1u32) ^ ((v >> 31) as U32)
 }
 
 /// ZigZag-decodes an unsigned 32-bit integer back into a signed 32-bit integer.
 @Inline
 @NoGC
 pub fun ZigZagDecode32(u: U32) -> I32 {
-	let mag = (u >> 1) as I32
-	if (u & (1 as U32)) == 0 as U32 {
-		mag
-	} else {
-		-mag - 1 as I32
-	}
+	((u >> 1u32) as I32) ^ -((u & 1u32) as I32)
 }
 
 /// ZigZag-encodes a signed 64-bit integer into an unsigned 64-bit integer.
 @Inline
 @NoGC
 pub fun ZigZagEncode64(v: I64) -> U64 {
-	if v >= 0 {
-		(v as U64) << 1
-	} else {
-		let mag = -(v + 1) as U64
-		(mag << 1) | (1 as U64)
-	}
+	((v as U64) << 1u64) ^ ((v >> 63) as U64)
 }
 
 /// ZigZag-decodes an unsigned 64-bit integer back into a signed 64-bit integer.
 @Inline
 @NoGC
 pub fun ZigZagDecode64(u: U64) -> I64 {
-	let mag = (u >> 1) as I64
-	if (u & (1 as U64)) == 0 as U64 {
-		mag
-	} else {
-		-mag - 1
-	}
+	((u >> 1u64) as I64) ^ -((u & 1u64) as I64)
 }
 
 // --- Tagged Fields (KIP-482 Flexible Versions) ---
@@ -474,20 +454,19 @@ def WireWriter {
 	}
 
 	/// Appends a non-nullable Kafka `BYTES` (`INT32` length + raw bytes).
-
 	pub fun WriteBytes(var self, data: List[U8]) {
-		self.WriteI32(data.Len() as I32)
-		self.WriteRawBytes(data)
+		let n = data.Len()
+		self.buf.Reserve(4 + n)
+		self.WriteI32(n as I32)
+		if n > 0 {
+			self.buf.AppendSlice(data.AsSlice())
+		}
 	}
 
 	/// Appends a Kafka `NULLABLE_BYTES` (`INT32` `-1` for `.None`, else length + bytes).
-
 	pub fun WriteNullableBytes(var self, data: ?List[U8]) {
 		match data {
-			.Some(bs) => {
-				self.WriteI32(bs.Len() as I32)
-				self.WriteRawBytes(bs)
-			}
+			.Some(bs) => self.WriteBytes(bs)
 			.None => self.WriteI32(-1 as I32)
 		}
 	}

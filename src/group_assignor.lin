@@ -1,0 +1,419 @@
+//! Kafka Consumer Group partition assignors (Range & Round-Robin) and
+//! `ConsumerGroupStateMachine`.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+/// Consumer group partition assignment strategy.
+pub enum AssignorStrategy {
+	Range
+	RoundRobin
+}
+
+def AssignorStrategy {
+	/// Returns Kafka's standard assignor protocol name (`"range"` or `"roundrobin"`).
+	pub fun ProtocolName(self) -> String {
+		match self {
+			.Range => "range"
+			.RoundRobin => "roundrobin"
+		}
+	}
+}
+
+/// Decoded member subscription used as input to partition assignors.
+pub struct GroupMemberSubscription {
+	pub memberId: String
+	pub topics: List[String]
+}
+
+fun SortStrings(xs: List[String]) -> List[String] {
+	let out = List[String].WithCapacity(xs.Len())
+	out.AppendAll(xs)
+	var i: I64 = 1
+	for i < out.Len() {
+		let cur = out[i]
+		var j = i
+		for j > 0 && out[j - 1] > cur {
+			out[j] = out[j - 1]
+			j -= 1
+		}
+		out[j] = cur
+		i += 1
+	}
+	out
+}
+
+fun SortI32s(xs: List[I32]) -> List[I32] {
+	let out = List[I32].WithCapacity(xs.Len())
+	out.AppendAll(xs)
+	var i: I64 = 1
+	for i < out.Len() {
+		let cur = out[i]
+		var j = i
+		for j > 0 && out[j - 1] > cur {
+			out[j] = out[j - 1]
+			j -= 1
+		}
+		out[j] = cur
+		i += 1
+	}
+	out
+}
+
+fun MemberSubscribesTo(sub: GroupMemberSubscription, topic: String) -> Bool {
+	for t in sub.topics {
+		if t == topic {
+			return true
+		}
+	}
+	false
+}
+
+fun CollectSortedSubscribedTopics(members: List[GroupMemberSubscription]) -> List[String] {
+	let topicSet: Map[String, Bool] = [:]
+	let topicsRaw: List[String] = []
+	for m in members {
+		for t in m.topics {
+			if !topicSet.Has(t) {
+				topicSet.Set(t, true)
+				topicsRaw.Push(t)
+			}
+		}
+	}
+	SortStrings(topicsRaw)
+}
+
+fun FilterTopicSubscribers(
+	sortedMembers: List[String],
+	subById: Map[String, GroupMemberSubscription],
+	topic: String,
+) -> List[String] {
+	let consumers: List[String] = []
+	for mid in sortedMembers {
+		let sub = match subById.Get(mid) {
+			.Some(s) => s
+			.None => continue
+		}
+		if MemberSubscribesTo(sub, topic) {
+			consumers.Push(mid)
+		}
+	}
+	consumers
+}
+
+/// Computes Kafka `RangeAssignor` partition assignments across `members`.
+pub fun AssignRange(
+	members: List[GroupMemberSubscription],
+	topicPartitions: Map[String, List[I32]],
+) -> Map[String, List[TopicPartition]] {
+	let result: Map[String, List[TopicPartition]] = [:]
+	let subById: Map[String, GroupMemberSubscription] = [:]
+	let memberIds: List[String] = []
+	for m in members {
+		result.Set(m.memberId, [])
+		subById.Set(m.memberId, m)
+		memberIds.Push(m.memberId)
+	}
+	let sortedMembers = SortStrings(memberIds)
+	let sortedTopics = CollectSortedSubscribedTopics(members)
+
+	for topic in sortedTopics {
+		let rawParts = match topicPartitions.Get(topic) {
+			.Some(ps) => SortI32s(ps)
+			.None => continue
+		}
+		if rawParts.Len() == 0 {
+			continue
+		}
+		let consumers = FilterTopicSubscribers(sortedMembers, subById, topic)
+		let nConsumers = consumers.Len()
+		if nConsumers == 0 {
+			continue
+		}
+		let nParts = rawParts.Len()
+		let base = nParts / nConsumers
+		let rem = nParts % nConsumers
+		var pCursor: I64 = 0
+		var ci: I64 = 0
+		for ci < nConsumers {
+			let take = base + (if ci < rem { 1 } else { 0 })
+			let mid = consumers[ci]
+			let assigned = result.Get(mid) ?? []
+			var k: I64 = 0
+			for k < take {
+				assigned.Push(TopicPartition{ topic: topic; partition: rawParts[pCursor] })
+				pCursor += 1
+				k += 1
+			}
+			result.Set(mid, assigned)
+			ci += 1
+		}
+	}
+	result
+}
+
+/// Computes Kafka `RoundRobinAssignor` partition assignments across `members`.
+pub fun AssignRoundRobin(
+	members: List[GroupMemberSubscription],
+	topicPartitions: Map[String, List[I32]],
+) -> Map[String, List[TopicPartition]] {
+	let result: Map[String, List[TopicPartition]] = [:]
+	let subById: Map[String, GroupMemberSubscription] = [:]
+	let memberIds: List[String] = []
+	for m in members {
+		result.Set(m.memberId, [])
+		subById.Set(m.memberId, m)
+		memberIds.Push(m.memberId)
+	}
+	let sortedMembers = SortStrings(memberIds)
+	if sortedMembers.Len() == 0 {
+		return result
+	}
+
+	let sortedTopics = CollectSortedSubscribedTopics(members)
+	let allTps: List[TopicPartition] = []
+	for topic in sortedTopics {
+		let ps = match topicPartitions.Get(topic) {
+			.Some(list) => SortI32s(list)
+			.None => continue
+		}
+		for p in ps {
+			allTps.Push(TopicPartition{ topic: topic; partition: p })
+		}
+	}
+
+	let nMembers = sortedMembers.Len()
+	var cursor: I64 = 0
+	for tp in allTps {
+		var tries: I64 = 0
+		for tries < nMembers {
+			let mid = sortedMembers[cursor]
+			cursor = (cursor + 1) % nMembers
+			if let .Some(sub) = subById.Get(mid) {
+				if MemberSubscribesTo(sub, tp.topic) {
+					let assigned = result.Get(mid) ?? []
+					assigned.Push(tp)
+					result.Set(mid, assigned)
+					break
+				}
+			}
+			tries += 1
+		}
+	}
+	result
+}
+
+fun GroupTopicPartitions(tps: List[TopicPartition]) -> ConsumerProtocolAssignment {
+	let byTopic: Map[String, List[I32]] = [:]
+	let topicOrder: List[String] = []
+	for tp in tps {
+		match byTopic.Get(tp.topic) {
+			.Some(ps) => {
+				ps.Push(tp.partition)
+				byTopic.Set(tp.topic, ps)
+			}
+			.None => {
+				topicOrder.Push(tp.topic)
+				byTopic.Set(tp.topic, [tp.partition])
+			}
+		}
+	}
+	let list: List[TopicPartitionAssignment] = []
+	for t in topicOrder {
+		if let .Some(ps) = byTopic.Get(t) {
+			list.Push(TopicPartitionAssignment{ topic: t; partitions: ps })
+		}
+	}
+	ConsumerProtocolAssignment{ assignments: list }
+}
+
+/// Lifecycle state of a Kafka Consumer Group member.
+pub enum ConsumerGroupState {
+	Unjoined
+	CoordinatorFound
+	Joined
+	Synced
+	RebalanceNeeded
+	Left
+}
+
+/// Sans-IO Consumer Group rebalance state machine:
+/// `FindCoordinator` -> `JoinGroup` -> `SyncGroup` -> `Heartbeat` -> (`RebalanceNeeded`) -> `LeaveGroup`.
+pub struct ConsumerGroupStateMachine {
+	pub groupId: String
+	pub topics: List[String]
+	pub strategy: AssignorStrategy
+	pub sessionTimeoutMs: I32
+	pub rebalanceTimeoutMs: I32
+	pub state: ConsumerGroupState
+	pub coordinatorNodeId: I32
+	pub coordinatorHost: String
+	pub coordinatorPort: I32
+	pub memberId: String
+	pub generationId: I32
+	pub leaderId: String
+	pub isLeader: Bool
+	pub assigned: List[TopicPartition]
+	groupMembers: List[JoinGroupMember]
+}
+
+def ConsumerGroupStateMachine {
+	/// Creates a new consumer group rebalance state machine for `groupId` subscribing to `topics`.
+	pub fun New(groupId: String, topics: List[String], strategy: AssignorStrategy) -> ConsumerGroupStateMachine {
+		ConsumerGroupStateMachine{
+			groupId: groupId
+			topics: topics
+			strategy: strategy
+			sessionTimeoutMs: 30000 as I32
+			rebalanceTimeoutMs: 60000 as I32
+			state: .Unjoined
+			coordinatorNodeId: -1 as I32
+			coordinatorHost: ""
+			coordinatorPort: 0 as I32
+			memberId: ""
+			generationId: -1 as I32
+			leaderId: ""
+			isLeader: false
+			assigned: []
+			groupMembers: []
+		}
+	}
+
+	/// Transitions on a `FindCoordinatorResponse`, storing coordinator broker metadata.
+	pub fun OnCoordinatorFound(var self, resp: FindCoordinatorResponse) -> Unit ! KafkaError {
+		if !resp.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(resp.errorCode, "kafka group: FindCoordinator failed"))
+		}
+		self.coordinatorNodeId = resp.nodeId
+		self.coordinatorHost = resp.host
+		self.coordinatorPort = resp.port
+		self.state = .CoordinatorFound
+		.Ok(.())
+	}
+
+	/// Builds the `JoinGroupRequest` for the current state and subscription.
+	pub fun BuildJoinRequest(self) -> JoinGroupRequest {
+		let meta = EncodeConsumerProtocolMetadata(ConsumerProtocolMetadata{ topics: self.topics })
+		JoinGroupRequest{
+			groupId: self.groupId
+			sessionTimeoutMs: self.sessionTimeoutMs
+			rebalanceTimeoutMs: self.rebalanceTimeoutMs
+			memberId: self.memberId
+			protocols: [JoinGroupProtocol{ name: self.strategy.ProtocolName(); metadata: meta }]
+		}
+	}
+
+	/// Transitions on `JoinGroupResponse`, capturing `memberId`, `generationId`, and leader member list.
+	pub fun OnJoinGroupResponse(var self, resp: JoinGroupResponse) -> Unit ! KafkaError {
+		if !resp.errorCode.IsOk() {
+			if resp.errorCode == .UnknownMemberId {
+				self.memberId = ""
+				self.generationId = -1 as I32
+				self.state = .RebalanceNeeded
+			}
+			return .Err(KafkaError.Protocol(resp.errorCode, "kafka group: JoinGroup failed"))
+		}
+		self.memberId = resp.memberId
+		self.generationId = resp.generationId
+		self.leaderId = resp.leader
+		self.isLeader = resp.leader == resp.memberId && resp.memberId != ""
+		self.groupMembers = resp.members
+		self.state = .Joined
+		.Ok(.())
+	}
+
+	/// Builds `SyncGroupRequest`; if this member is the group leader, computes partition assignments
+	/// using `self.strategy` (`Range` or `RoundRobin`) across `topicPartitions`.
+	pub fun BuildSyncRequest(self, topicPartitions: Map[String, List[I32]]) -> SyncGroupRequest ! KafkaError {
+		let wireAssigns: List[SyncGroupAssignment] = []
+		if self.isLeader {
+			let subs: List[GroupMemberSubscription] = []
+			for m in self.groupMembers {
+				let decoded = try DecodeConsumerProtocolMetadata(m.metadata)
+				subs.Push(GroupMemberSubscription{ memberId: m.memberId; topics: decoded.topics })
+			}
+			let plan = match self.strategy {
+				.Range => AssignRange(subs, topicPartitions)
+				.RoundRobin => AssignRoundRobin(subs, topicPartitions)
+			}
+			for m in self.groupMembers {
+				let tps = plan.Get(m.memberId) ?? []
+				let encoded = EncodeConsumerProtocolAssignment(GroupTopicPartitions(tps))
+				wireAssigns.Push(SyncGroupAssignment{ memberId: m.memberId; assignment: encoded })
+			}
+		}
+		.Ok(SyncGroupRequest{
+			groupId: self.groupId
+			generationId: self.generationId
+			memberId: self.memberId
+			assignments: wireAssigns
+		})
+	}
+
+	/// Transitions on `SyncGroupResponse`, decoding this member's assigned `TopicPartition`s.
+	pub fun OnSyncGroupResponse(var self, resp: SyncGroupResponse) -> Unit ! KafkaError {
+		if !resp.errorCode.IsOk() {
+			if resp.errorCode == .RebalanceInProgress || resp.errorCode == .IllegalGeneration {
+				self.state = .RebalanceNeeded
+			} else if resp.errorCode == .UnknownMemberId {
+				self.memberId = ""
+				self.generationId = -1 as I32
+				self.state = .RebalanceNeeded
+			}
+			return .Err(KafkaError.Protocol(resp.errorCode, "kafka group: SyncGroup failed"))
+		}
+		let decoded = try DecodeConsumerProtocolAssignment(resp.assignment)
+		let flat: List[TopicPartition] = []
+		for ta in decoded.assignments {
+			for p in ta.partitions {
+				flat.Push(TopicPartition{ topic: ta.topic; partition: p })
+			}
+		}
+		self.assigned = flat
+		self.state = .Synced
+		.Ok(.())
+	}
+
+	/// Builds a `HeartbeatRequest` for the current generation and member ID.
+	pub fun BuildHeartbeatRequest(self) -> HeartbeatRequest {
+		HeartbeatRequest{
+			groupId: self.groupId
+			generationId: self.generationId
+			memberId: self.memberId
+		}
+	}
+
+	/// Transitions on `HeartbeatResponse`; flags `.RebalanceNeeded` on `RebalanceInProgress` / `IllegalGeneration` / `UnknownMemberId`.
+	pub fun OnHeartbeatResponse(var self, resp: HeartbeatResponse) -> Unit ! KafkaError {
+		if resp.errorCode.IsOk() {
+			return .Ok(.())
+		}
+		if resp.errorCode == .RebalanceInProgress || resp.errorCode == .IllegalGeneration {
+			self.state = .RebalanceNeeded
+		} else if resp.errorCode == .UnknownMemberId {
+			self.memberId = ""
+			self.generationId = -1 as I32
+			self.state = .RebalanceNeeded
+		}
+		.Err(KafkaError.Protocol(resp.errorCode, "kafka group: Heartbeat failed"))
+	}
+
+	/// Builds a `LeaveGroupRequest` for graceful member shutdown.
+	pub fun BuildLeaveRequest(self) -> LeaveGroupRequest {
+		LeaveGroupRequest{ groupId: self.groupId; memberId: self.memberId }
+	}
+
+	/// Transitions to `.Left` on `LeaveGroupResponse`, clearing membership and assigned partitions.
+	pub fun OnLeaveGroupResponse(var self, resp: LeaveGroupResponse) -> Unit ! KafkaError {
+		if !resp.errorCode.IsOk() {
+			return .Err(KafkaError.Protocol(resp.errorCode, "kafka group: LeaveGroup failed"))
+		}
+		self.memberId = ""
+		self.generationId = -1 as I32
+		self.leaderId = ""
+		self.isLeader = false
+		self.assigned = []
+		self.groupMembers = []
+		self.state = .Left
+		.Ok(.())
+	}
+}

@@ -51,7 +51,7 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Pure-Lin boundary check
         shell: bash
@@ -65,6 +65,13 @@ jobs:
       - name: Run tests
         run: lin test --no-cache -v .
 
+      - name: Run optimized tests
+        run: lin test --no-cache --opt speed -v .
+
       - name: Race tests (Linux)
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
+
+      - name: UBSan tests (Linux)
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan .

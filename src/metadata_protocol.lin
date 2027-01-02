@@ -1,0 +1,354 @@
+//! Apache Kafka `Metadata` (API Key 3, v1 / v4 / v9) request/response structs and wire codecs.
+//!
+//! Zero OS or networking dependencies; compiles on all Lin targets.
+
+/// Request payload for `Metadata` (v1, v4, or v9).
+pub struct MetadataRequest {
+	/// `.None` requests metadata for all topics; `.Some([])` requests cluster brokers only.
+	pub topics: ?List[String]
+	pub allowAutoTopicCreation: Bool
+	pub includeClusterAuthorizedOperations: Bool
+	pub includeTopicAuthorizedOperations: Bool
+}
+
+def MetadataRequest {
+	/// Creates a `MetadataRequest` for the specified `topics` (`.None` for all topics).
+	pub fun New(topics: ?List[String], allowAutoTopicCreation: Bool) -> MetadataRequest {
+		MetadataRequest{
+			topics: topics
+			allowAutoTopicCreation: allowAutoTopicCreation
+			includeClusterAuthorizedOperations: false
+			includeTopicAuthorizedOperations: false
+		}
+	}
+}
+
+/// Broker node descriptor in a `MetadataResponse`.
+pub struct BrokerMetadata {
+	pub nodeId: I32
+	pub host: String
+	pub port: I32
+	pub rack: ?String
+}
+
+/// Partition leadership and replica state in a `MetadataResponse`.
+pub struct PartitionMetadata {
+	pub errorCode: KafkaErrorCode
+	pub partitionIndex: I32
+	pub leaderId: I32
+	pub leaderEpoch: I32
+	pub replicaNodes: List[I32]
+	pub isrNodes: List[I32]
+	pub offlineReplicas: List[I32]
+}
+
+/// Topic descriptor in a `MetadataResponse`.
+pub struct TopicMetadata {
+	pub errorCode: KafkaErrorCode
+	pub name: String
+	pub isInternal: Bool
+	pub partitions: List[PartitionMetadata]
+	pub topicAuthorizedOperations: I32
+}
+
+/// Decoded `Metadata` response (v1, v4, or v9).
+pub struct MetadataResponse {
+	pub correlationId: I32
+	pub throttleTimeMs: I32
+	pub brokers: List[BrokerMetadata]
+	pub clusterId: ?String
+	pub controllerId: I32
+	pub topics: List[TopicMetadata]
+	pub clusterAuthorizedOperations: I32
+}
+
+def MetadataResponse {
+	/// Looks up topic metadata by name.
+	pub fun FindTopic(self, name: String) -> ?TopicMetadata {
+		var i: I64 = 0
+		for i < self.topics.Len() {
+			if self.topics[i].name == name {
+				return .Some(self.topics[i])
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Looks up broker metadata by `nodeId`.
+	pub fun FindBroker(self, nodeId: I32) -> ?BrokerMetadata {
+		var i: I64 = 0
+		for i < self.brokers.Len() {
+			if self.brokers[i].nodeId == nodeId {
+				return .Some(self.brokers[i])
+			}
+			i += 1
+		}
+		.None
+	}
+}
+
+/// Encodes a framed `Metadata` request (v1, v4, or v9).
+fun EncodeMetadataRequestInternal(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: MetadataRequest,
+	maxFrameBytes: I64,
+) -> List[U8] ! KafkaError {
+	if apiVersion != 1 as I16 && apiVersion != 4 as I16 && apiVersion != 9 as I16 {
+		return .Err(KafkaError.Codec("kafka: unsupported Metadata version " + (apiVersion as I64).ToString() + " (supported: 1, 4, 9)"))
+	}
+	var estimate: I64 = 4 + 32 + 16
+	if let .Some(cid) = clientId {
+		estimate += cid.Len()
+	}
+	if let .Some(ts) = req.topics {
+		estimate += ts.Len() * 4
+		for topic in ts {
+			estimate += topic.Len()
+		}
+	}
+	var w = WireWriter.NewFramedWithCapacity(estimate)
+	let hdr = RequestHeader.New(API_METADATA, apiVersion, correlationId, clientId)
+	hdr.EncodeTo(var w, RequestHeaderVersion(API_METADATA, apiVersion))
+
+	if apiVersion == 9 as I16 {
+		match req.topics {
+			.None => w.WriteCompactArrayLen(-1)
+			.Some(ts) => {
+				w.WriteCompactArrayLen(ts.Len())
+				for topic in ts {
+					w.WriteCompactString(topic)
+					w.WriteEmptyTaggedFields()
+				}
+			}
+		}
+		w.WriteBool(req.allowAutoTopicCreation)
+		w.WriteBool(req.includeClusterAuthorizedOperations)
+		w.WriteBool(req.includeTopicAuthorizedOperations)
+		w.WriteEmptyTaggedFields()
+	} else {
+		match req.topics {
+			.None => w.WriteArrayLen(-1)
+			.Some(ts) => {
+				w.WriteArrayLen(ts.Len())
+				for topic in ts {
+					w.WriteString(topic)
+				}
+			}
+		}
+		if apiVersion >= 4 as I16 {
+			w.WriteBool(req.allowAutoTopicCreation)
+		}
+	}
+	FinishKafkaFrameWithLimit(var w, maxFrameBytes)
+}
+
+pub fun EncodeMetadataRequest(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: MetadataRequest,
+) -> List[U8] ! KafkaError {
+	EncodeMetadataRequestInternal(apiVersion, correlationId, clientId, req, DEFAULT_MAX_FRAME_BYTES)
+}
+
+pub fun EncodeMetadataRequestWithMaxFrameBytes(
+	apiVersion: I16,
+	correlationId: I32,
+	clientId: ?String,
+	req: MetadataRequest,
+	maxFrameBytes: I64,
+) -> List[U8] ! KafkaError {
+	EncodeMetadataRequestInternal(apiVersion, correlationId, clientId, req, maxFrameBytes)
+}
+
+fun ReadI32List(var r: WireReader, flexible: Bool) -> List[I32] ! KafkaError {
+	let count = if flexible {
+		try r.ReadCompactArrayLen()
+	} else {
+		try r.ReadArrayLen()
+	}
+	let out = List[I32].WithCapacity(DecodeCapacity(count, r.Remaining(), 4))
+	var i: I64 = 0
+	for i < count {
+		out.Push(try r.ReadI32())
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun DecodeMetadataBrokers(var r: WireReader, flexible: Bool) -> List[BrokerMetadata] ! KafkaError {
+	let brokerCount = if flexible {
+		try r.ReadCompactArrayLen()
+	} else {
+		try r.ReadArrayLen()
+	}
+	let brokers = List[BrokerMetadata].WithCapacity(DecodeCapacity(brokerCount, r.Remaining(), 16))
+	var bi: I64 = 0
+	for bi < brokerCount {
+		let nodeId = try r.ReadI32()
+		let host = if flexible {
+			try r.ReadCompactString()
+		} else {
+			try r.ReadString()
+		}
+		let port = try r.ReadI32()
+		let rack = if flexible {
+			try r.ReadCompactNullableString()
+		} else {
+			try r.ReadNullableString()
+		}
+		if flexible {
+			_ = try r.ReadTaggedFields()
+		}
+		brokers.Push(BrokerMetadata{
+			nodeId: nodeId
+			host: host
+			port: port
+			rack: rack
+		})
+		bi += 1
+	}
+	.Ok(brokers)
+}
+
+fun DecodeMetadataPartitions(
+	var r: WireReader,
+	apiVersion: I16,
+	flexible: Bool,
+) -> List[PartitionMetadata] ! KafkaError {
+	let partCount = if flexible {
+		try r.ReadCompactArrayLen()
+	} else {
+		try r.ReadArrayLen()
+	}
+	let parts = List[PartitionMetadata].WithCapacity(DecodeCapacity(partCount, r.Remaining(), 16))
+	var pi: I64 = 0
+	for pi < partCount {
+		let pErr = KafkaErrorCode.FromCode(try r.ReadI16())
+		let pIdx = try r.ReadI32()
+		let leaderId = try r.ReadI32()
+		var leaderEpoch: I32 = -1 as I32
+		if apiVersion >= 7 as I16 {
+			leaderEpoch = try r.ReadI32()
+		}
+		let replicas = try ReadI32List(var r, flexible)
+		let isr = try ReadI32List(var r, flexible)
+		var offline: List[I32] = []
+		if apiVersion >= 5 as I16 {
+			offline = try ReadI32List(var r, flexible)
+		}
+		if flexible {
+			_ = try r.ReadTaggedFields()
+		}
+		parts.Push(PartitionMetadata{
+			errorCode: pErr
+			partitionIndex: pIdx
+			leaderId: leaderId
+			leaderEpoch: leaderEpoch
+			replicaNodes: replicas
+			isrNodes: isr
+			offlineReplicas: offline
+		})
+		pi += 1
+	}
+	.Ok(parts)
+}
+
+/// Decodes a `Metadata` response (v1, v4, or v9) from unframed payload bytes.
+fun DecodeMetadataResponseInternal(
+	apiVersion: I16,
+	payload: List[U8],
+	maxFrameBytes: I64,
+) -> MetadataResponse ! KafkaError {
+	try ValidateKafkaMessageSize(payload, maxFrameBytes)
+	if apiVersion != 1 as I16 && apiVersion != 4 as I16 && apiVersion != 9 as I16 {
+		return .Err(KafkaError.Codec("kafka: unsupported Metadata version " + (apiVersion as I64).ToString() + " (supported: 1, 4, 9)"))
+	}
+	let flexible = apiVersion >= 9 as I16
+	var r = WireReader.New(payload)
+	let hdr = try ResponseHeader.DecodeFrom(var r, ResponseHeaderVersion(API_METADATA, apiVersion))
+
+	var throttleMs: I32 = 0 as I32
+	if apiVersion >= 3 as I16 {
+		throttleMs = try r.ReadI32()
+	}
+
+	let brokers = try DecodeMetadataBrokers(var r, flexible)
+
+	var clusterId: ?String = .None
+	if apiVersion >= 2 as I16 {
+		clusterId = if flexible {
+			try r.ReadCompactNullableString()
+		} else {
+			try r.ReadNullableString()
+		}
+	}
+	let controllerId = try r.ReadI32()
+
+	let topicCount = if flexible {
+		try r.ReadCompactArrayLen()
+	} else {
+		try r.ReadArrayLen()
+	}
+	let topics = List[TopicMetadata].WithCapacity(DecodeCapacity(topicCount, r.Remaining(), 12))
+	var ti: I64 = 0
+	for ti < topicCount {
+		let errCode = KafkaErrorCode.FromCode(try r.ReadI16())
+		let name = if flexible {
+			try r.ReadCompactString()
+		} else {
+			try r.ReadString()
+		}
+		let isInternal = try r.ReadBool()
+		let parts = try DecodeMetadataPartitions(var r, apiVersion, flexible)
+
+		var topicAuthOps: I32 = -2147483648 as I32
+		if apiVersion >= 8 as I16 {
+			topicAuthOps = try r.ReadI32()
+		}
+		if flexible {
+			_ = try r.ReadTaggedFields()
+		}
+		topics.Push(TopicMetadata{
+			errorCode: errCode
+			name: name
+			isInternal: isInternal
+			partitions: parts
+			topicAuthorizedOperations: topicAuthOps
+		})
+		ti += 1
+	}
+
+	var clusterAuthOps: I32 = -2147483648 as I32
+	if apiVersion >= 8 as I16 {
+		clusterAuthOps = try r.ReadI32()
+	}
+	if flexible {
+		_ = try r.ReadTaggedFields()
+	}
+
+	.Ok(MetadataResponse{
+		correlationId: hdr.correlationId
+		throttleTimeMs: throttleMs
+		brokers: brokers
+		clusterId: clusterId
+		controllerId: controllerId
+		topics: topics
+		clusterAuthorizedOperations: clusterAuthOps
+	})
+}
+
+pub fun DecodeMetadataResponse(apiVersion: I16, payload: List[U8]) -> MetadataResponse ! KafkaError {
+	DecodeMetadataResponseInternal(apiVersion, payload, DEFAULT_MAX_FRAME_BYTES)
+}
+
+pub fun DecodeMetadataResponseWithMaxFrameBytes(
+	apiVersion: I16,
+	payload: List[U8],
+	maxFrameBytes: I64,
+) -> MetadataResponse ! KafkaError {
+	DecodeMetadataResponseInternal(apiVersion, payload, maxFrameBytes)
+}

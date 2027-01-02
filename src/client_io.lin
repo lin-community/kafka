@@ -1,0 +1,393 @@
+//! Connection dialing, broker address parsing, and `KafkaClient` low-level
+//! framed transport I/O (`BuildTarget.HAS_NET`).
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+import std.time
+
+/// Parses `"host:port"`, `"host"`, or `"kafka://host:port"` into `.(host, port)`.
+pub fun ParseBrokerAddr(addr: String) -> struct(String, I64) ! KafkaError {
+	var clean = addr
+	if clean.StartsWith("kafka://") {
+		clean = clean.Slice(8, clean.Len())
+	}
+	if clean == "" {
+		return .Err(KafkaError.Client("kafka: empty broker address"))
+	}
+	// Bracketed IPv6 literal: "[::1]:9092" or "[::1]".
+	if clean.StartsWith("[") {
+		var closeIdx: I64 = -1
+		var bi: I64 = 1
+		for bi < clean.Len() {
+			if clean.ByteAt(bi) == b']' {
+				closeIdx = bi
+				break
+			}
+			bi += 1
+		}
+		if closeIdx <= 1 {
+			return .Err(KafkaError.Client("kafka: malformed IPv6 broker address '" + addr + "'"))
+		}
+		let v6host = clean.Slice(1, closeIdx)
+		if closeIdx + 1 == clean.Len() {
+			return .Ok(.(v6host, DEFAULT_KAFKA_PORT))
+		}
+		if clean.ByteAt(closeIdx + 1) != b':' {
+			return .Err(KafkaError.Client("kafka: malformed broker address '" + addr + "'"))
+		}
+		let portStr = clean.Slice(closeIdx + 2, clean.Len())
+		let port = try ParsePositiveInt(portStr)
+		return .Ok(.(v6host, port))
+	}
+	// Find last ':' for host:port split (supports IPv4, hostnames & bare IPv6).
+	var colonCount: I64 = 0
+	var colonIdx: I64 = -1
+	var i: I64 = 0
+	for i < clean.Len() {
+		if clean.ByteAt(i) == b':' {
+			colonCount += 1
+			colonIdx = i
+		}
+		i += 1
+	}
+	if colonCount == 0 || colonCount > 1 {
+		return .Ok(.(clean, DEFAULT_KAFKA_PORT))
+	}
+	let host = clean.Slice(0, colonIdx)
+	let portStr = clean.Slice(colonIdx + 1, clean.Len())
+	if host == "" {
+		return .Err(KafkaError.Client("kafka: missing host in broker address '" + addr + "'"))
+	}
+	let port = try ParsePositiveInt(portStr)
+	.Ok(.(host, port))
+}
+
+fun SendAllKafka(var transport: Transport, bytes: List[U8]) -> Unit ! KafkaError {
+	if bytes.Len() == 0 {
+		return .Ok(.())
+	}
+	match transport.WriteBytes(bytes) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(KafkaError.Transport("kafka: tcp send failed: " + e.ToString()))
+	}
+}
+
+/// Sends a Kafka wire frame `(head, body)` prefixed by its 4-byte BE length using
+/// zero-copy vectored I/O (`writev` on plain TCP, sequential fallback on TLS).
+pub fun SendKafkaFramedPair(
+	var transport: Transport,
+	head: Slice[U8],
+	body: Slice[U8],
+	maxFrameBytes: I64,
+) -> Unit ! KafkaError {
+	let total = head.Len() + body.Len()
+	try ValidateKafkaFrameLength(total, maxFrameBytes)
+	let lenHdr: Array[U8, 4] = [
+		((total >> 24) & 0xFF) as U8, ((total >> 16) & 0xFF) as U8, ((total >> 8) & 0xFF) as U8,
+		(total & 0xFF) as U8,
+	]
+	let bufs: Array[Slice[U8], 3] = [lenHdr.AsSlice(), head, body]
+	match transport.WriteVectored(bufs[0..3]) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(KafkaError.Transport("kafka: vectored tcp send failed: " + e.ToString()))
+	}
+}
+
+fun DialTlsTransport(tcp: net.TcpStream, config: KafkaConfig) -> Transport ! KafkaError {
+	let verifyName = if config.serverName.Len() > 0 {
+		config.serverName
+	} else {
+		config.host
+	}
+	let writeTimeout = if config.writeTimeoutMs > 0 {
+		config.writeTimeoutMs
+	} else {
+		config.readTimeoutMs
+	}
+	match TlsHandshake(tcp, verifyName, config.rootCaPem, config.readTimeoutMs, writeTimeout) {
+		.Ok(stream) => .Ok(Transport.Tls(stream))
+		.Err(e) => {
+			var closed = tcp
+			closed.Close()
+			.Err(KafkaError{
+				kind: e.kind
+				code: e.code
+				message: "kafka: tls handshake failed: " + e.message
+				isProtocolError: false
+			})
+		}
+	}
+}
+
+fun DialTransport(config: KafkaConfig) -> Transport ! KafkaError {
+	if config.port <= 0 || config.port > 65535 {
+		return .Err(KafkaError.Client("kafka: invalid port " + config.port.ToString()))
+	}
+	let ips = match net.Resolve(config.host) {
+		.Ok(addrs) => addrs
+		.Err(e) => return .Err(KafkaError.Client("kafka: failed to resolve host '" + config.host + "': " + e.ToString()))
+	}
+	if ips.Len() == 0 {
+		return .Err(KafkaError.Client("kafka: failed to resolve host '" + config.host + "'"))
+	}
+	let connectTimeout = if config.connectTimeoutMs > 0 {
+		config.connectTimeoutMs
+	} else {
+		DEFAULT_CONNECT_TIMEOUT_MS
+	}
+	let connectOpts = net.ConnectConfig{
+		timeout: time.Duration.FromMillis(connectTimeout)
+		noDelay: true
+		keepAlive: false
+	}
+	var tcpOpt: ?net.TcpStream = .None
+	var lastErr = ""
+	for ip in ips {
+		let addr = net.SocketAddr.New(ip, config.port as U16)
+		match net.TcpStream.ConnectWith(addr, connectOpts) {
+			.Ok(s) => {
+				tcpOpt = .Some(s)
+				break
+			}
+			.Err(e) => {
+				lastErr = e.ToString()
+			}
+		}
+	}
+	var tcp = match tcpOpt {
+		.Some(s) => s
+		.None => return .Err(KafkaError.Client("kafka: failed to connect to " + config.host + ":" + config.port.ToString() + ": " + lastErr))
+	}
+	if config.readTimeoutMs > 0 {
+		tcp.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
+	}
+	let writeTimeout = if config.writeTimeoutMs > 0 {
+		config.writeTimeoutMs
+	} else {
+		config.readTimeoutMs
+	}
+	if writeTimeout > 0 {
+		tcp.SetWriteTimeout(time.Duration.FromMillis(writeTimeout))
+	}
+	if !config.tlsEnabled {
+		return .Ok(Transport.Plain(tcp))
+	}
+	// TLS is explicitly requested: any handshake/verification failure must reject
+	// the connection instead of silently downgrading to plaintext.
+	DialTlsTransport(tcp, config)
+}
+
+/// A single topic/partition record batch for pipelined produce requests.
+pub struct ProduceItem {
+	pub topic: String
+	pub partition: I32
+	pub records: List[Record]
+}
+
+def ProduceItem {
+	/// Constructs a `ProduceItem`.
+	pub fun New(topic: String, partition: I32, records: List[Record]) -> ProduceItem {
+		ProduceItem{ topic: topic; partition: partition; records: records }
+	}
+}
+
+/// Stateful TCP/TLS client for the Apache Kafka binary wire protocol.
+pub struct KafkaClient {
+	transport: Transport
+	readBuf: List[U8]
+	readPos: I64
+	nextCorrelationId: I32
+	pub config: KafkaConfig
+	closed: Bool
+}
+
+def KafkaClient {
+	/// Connects to a Kafka broker at `addr` (e.g. `"127.0.0.1:9092"`).
+	pub fun Connect(addr: String) -> KafkaClient ! KafkaError {
+		let cfg = try KafkaConfig.FromAddr(addr)
+		KafkaClient.ConnectConfig(cfg)
+	}
+
+	/// Connects to a Kafka broker using an explicit `KafkaConfig`.
+	pub fun ConnectConfig(config: KafkaConfig) -> KafkaClient ! KafkaError {
+		let transport = match DialTransport(config) {
+			.Ok(t) => t
+			.Err(e) => return .Err(e)
+		}
+		.Ok(KafkaClient.FromTransport(transport, config))
+	}
+
+	/// Wraps an already-connected `std.net.TcpStream` in a `KafkaClient` (plaintext).
+	pub fun FromStream(stream: net.TcpStream, config: KafkaConfig) -> KafkaClient {
+		KafkaClient.FromTransport(Transport.Plain(stream), config)
+	}
+
+	/// Wraps an already-established `Transport` (plaintext or TLS 1.3) in a `KafkaClient`.
+	pub fun FromTransport(transport: Transport, config: KafkaConfig) -> KafkaClient {
+		let emptyBuf: List[U8] = []
+		KafkaClient{
+			transport: transport
+			readBuf: emptyBuf
+			readPos: 0
+			nextCorrelationId: 1 as I32
+			config: config
+			closed: false
+		}
+	}
+
+	/// Returns `true` if this client has been closed.
+	pub fun IsClosed(self) -> Bool {
+		self.closed
+	}
+
+	/// Closes the underlying transport (plaintext TCP or TLS 1.3, idempotent).
+	pub fun Close(var self) {
+		if !self.closed {
+			self.closed = true
+			self.transport.Close()
+		}
+	}
+
+	fun AllocCorrelationId(var self) -> I32 {
+		let id = self.nextCorrelationId
+		self.nextCorrelationId = (id as I64 + 1) as I32
+		if self.nextCorrelationId <= 0 as I32 {
+			self.nextCorrelationId = 1 as I32
+		}
+		id
+	}
+
+	fun CompactReadBuf(var self) {
+		let rem = self.readBuf.Len() - self.readPos
+		if rem <= 0 {
+			self.readBuf.Clear()
+			self.readPos = 0
+			return
+		}
+		if self.readPos >= READ_BUF_COMPACT_THRESHOLD && self.readPos * 2 >= self.readBuf.Len() {
+			let next = List[U8].WithCapacity(rem)
+			next.AppendSlice(self.readBuf[self.readPos..self.readBuf.Len()])
+			self.readBuf = next
+			self.readPos = 0
+		}
+	}
+
+	fun ValidateOutgoingFrame(self, frame: List[U8]) -> Unit ! KafkaError {
+		if frame.Len() < 4 {
+			return .Err(KafkaError.Codec("kafka wire: frame too short for length prefix (" + frame.Len().ToString() + " bytes)"))
+		}
+		match ValidateKafkaFramedPacket(frame, self.config.EffectiveMaxFrameBytes()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(KafkaError{
+				kind: e.kind
+				code: e.code
+				message: "outgoing " + e.message
+				isProtocolError: false
+			})
+		}
+		.Ok(.())
+	}
+
+	fun WriteFrame(var self, frame: List[U8]) -> Unit ! KafkaError {
+		if self.closed {
+			return .Err(KafkaError.Transport("kafka: client is closed"))
+		}
+		try self.ValidateOutgoingFrame(frame)
+		if let .Err(e) = SendAllKafka(var self.transport, frame) {
+			self.Close()
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
+	fun ReadFrame(var self) -> List[U8] ! KafkaError {
+		if self.closed {
+			return .Err(KafkaError.Transport("kafka: client is closed"))
+		}
+		for {
+			let unframed = match UnframeKafkaPacketWithError(self.readBuf, self.readPos, self.config.EffectiveMaxFrameBytes()) {
+				.Ok(v) => v
+				.Err(e) => {
+					self.Close()
+					return .Err(e)
+				}
+			}
+			if let .Some(pair) = unframed {
+				self.readPos += pair.1
+				self.CompactReadBuf()
+				return .Ok(pair.0)
+			}
+			let got = match self.transport.ReadInto(self.readBuf, KAFKA_RECV_CHUNK_SIZE) {
+				.Ok(n) => n
+				.Err(e) => {
+					self.Close()
+					return .Err(KafkaError.Transport("kafka: tcp recv failed: " + e.ToString()))
+				}
+			}
+			if got == 0 {
+				self.Close()
+				return .Err(KafkaError.Transport("kafka: unexpected EOF from broker"))
+			}
+		}
+		.Err(KafkaError.Transport("kafka: connection closed"))
+	}
+
+	fun RoundTrip(var self, frame: List[U8], expectedCorrelationId: I32) -> List[U8] ! KafkaError {
+		try self.WriteFrame(frame)
+		let payload = try self.ReadFrame()
+		if payload.Len() < 4 {
+			return .Err(KafkaError.Codec("kafka: response frame too short for correlation_id"))
+		}
+		var r = WireReader.FromRange(payload, 0, 4)
+		let gotCid = try r.ReadI32()
+		if gotCid != expectedCorrelationId {
+			return .Err(KafkaError.Codec("kafka: correlation_id mismatch (expected " +
+				(expectedCorrelationId as I64).ToString() + ", got " + (gotCid as I64).ToString() +
+				")"))
+		}
+		.Ok(payload)
+	}
+
+	/// Pipelines multiple framed Kafka requests on the same TCP connection (sending all frames
+	/// before awaiting responses) and verifies each response's `correlationId` in order.
+	pub fun RoundTripPipeline(
+		var self,
+		frames: List[List[U8]],
+		expectedCorrelationIds: List[I32],
+	) -> List[List[U8]] ! KafkaError {
+		if frames.Len() != expectedCorrelationIds.Len() {
+			return .Err(KafkaError.Client("kafka: RoundTripPipeline frames and correlationIds length mismatch"))
+		}
+		var i: I64 = 0
+		if !self.closed {
+			for i < frames.Len() {
+				try self.ValidateOutgoingFrame(frames[i])
+				i += 1
+			}
+		}
+		i = 0
+		for i < frames.Len() {
+			try self.WriteFrame(frames[i])
+			i += 1
+		}
+		let payloads = List[List[U8]].WithCapacity(expectedCorrelationIds.Len())
+		i = 0
+		for i < expectedCorrelationIds.Len() {
+			let payload = try self.ReadFrame()
+			if payload.Len() < 4 {
+				return .Err(KafkaError.Codec("kafka: pipelined response frame too short for correlation_id"))
+			}
+			var r = WireReader.FromRange(payload, 0, 4)
+			let gotCid = try r.ReadI32()
+			if gotCid != expectedCorrelationIds[i] {
+				return .Err(KafkaError.Codec("kafka: pipelined correlation_id mismatch (expected " +
+					(expectedCorrelationIds[i] as I64).ToString() + ", got " +
+					(gotCid as I64).ToString() + ")"))
+			}
+			payloads.Push(payload)
+			i += 1
+		}
+		.Ok(payloads)
+	}
+}

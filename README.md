@@ -57,7 +57,7 @@ Pure-Lin Apache Kafka binary wire protocol client for the [Lin](https://github.c
 
 ```toml
 [dependencies]
-"lin-community/kafka" = "0.3.4"
+"lin-community/kafka" = "0.3.6"
 ```
 
 ```bash
@@ -148,20 +148,19 @@ fun StreamExample() -> Unit ! kafka.KafkaError {
 
 ## Benchmarks
 
-Measured with `lin bench . --samples 5 --time 200ms` on Apple M6 (`aarch64-macos`, Lin `0.22.0-rc.1`), comparing `0.3.3` baseline against `0.3.4` (zero-pin big-endian wire reads, single-pass `KafkaProtocol.decode`, inlined `< 0x80` ZigZag fast paths, and zero-alloc `*Into` / span codecs):
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` on `aarch64-macos` with `Lin 0.22.0` (`0.3.6`: modularized codecs, branchless ZigZag encode/decode, pre-reserved `WireWriter.WriteBytes`, and zero-alloc `*Into` / span codecs):
 
-| Benchmark | `0.3.3` Median | `0.3.4` Median | Throughput (`0.3.4`) | Allocs (`0.3.4`) | Speedup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchKafkaCrc32c64KB` | `7.1 us` | `5.3 us` | `11.62 GB/s` | `0 B / 0` | `1.34×` |
-| `BenchKafkaWireRoundTrip64KB` | `17.4 us` | `9.2 us` | `6.66 GB/s` | `256.2 KB / 8` | `1.89×` |
-| `BenchKafkaWireRoundTripInto64KB` (zero-alloc) | `17.4 us`* | `751.2 ns` | `81.25 GB/s` | `0 B / 0` | `23.16×` |
-| `BenchKafkaRecordBatchEncodeDecode64` | `114.3 us` | `86.5 us` | `52.1 MB/s` | `28.8 KB / 579` | `1.32×` |
-| `BenchKafkaRecordBatchEncodeIntoDecodeSpans64` (zero-alloc) | `114.3 us`* | `20.7 us` | `218.0 MB/s` | `0 B / 0` | `5.52×` |
-| `BenchKafkaProduceSendRecv64KB` | `5.3 us` | `4.6 us` | `13.41 GB/s` | `65.4 KB / 9` | `1.15×` |
-| `BenchSmartKafkaReadBufferDecodeAndSharedBytes/readbuffer_decode` | `414.9 ns` | `348.2 ns` | `156.1 MB/s` | `113 B / 2` | `1.19×` |
-| `BenchSmartKafkaReadBufferDecodeAndSharedBytes/shared_bytes_encode` | `381.3 ns` | `325.2 ns` | `155.4 MB/s` | `128 B / 3` | `1.17×` |
-
-*\*Compared against the `0.3.3` allocating round-trip baseline over the identical payload / 64-record batch.*
+| Benchmark | `0.3.6` Median | Throughput (`0.3.6`) | Allocs (`0.3.6`) |
+| --- | ---: | ---: | ---: |
+| `BenchKafkaTransportPlainRoundTrip1KB` | `24.6 us` | `79.5 MB/s` | `0 B / 0` |
+| `BenchKafkaCrc32c64KB` | `5.8 us` | `10.47 GB/s` | `0 B / 0` |
+| `BenchKafkaWireRoundTrip64KB` | `9.8 us` | `6.22 GB/s` | `256.2 KB / 7` |
+| `BenchKafkaWireRoundTripInto64KB` (zero-alloc) | `743.2 ns` | `82.12 GB/s` | `0 B / 0` |
+| `BenchKafkaRecordBatchEncodeDecode64` | `87.5 us` | `51.5 MB/s` | `28.6 KB / 574` |
+| `BenchKafkaRecordBatchEncodeIntoDecodeSpans64` (zero-alloc) | `23.5 us` | `191.6 MB/s` | `0 B / 0` |
+| `BenchKafkaProduceSendRecv64KB` | `5.7 us` | `10.81 GB/s` | `65.4 KB / 9` |
+| `BenchSmartKafkaReadBufferDecodeAndSharedBytes/readbuffer_decode` | `381.5 ns` | `142.5 MB/s` | `114 B / 2` |
+| `BenchSmartKafkaReadBufferDecodeAndSharedBytes/shared_bytes_encode` | `369.4 ns` | `136.8 MB/s` | `127 B / 3` |
 
 ## Testing
 
